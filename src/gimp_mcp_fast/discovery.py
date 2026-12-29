@@ -105,10 +105,17 @@ def _flatpak_uses_host_xdg_config(
     if proc.returncode != 0:
         return False
 
-    uses_host = False
+    current_section: str | None = None
+    general_xdg_config: bool | None = None
+    specific_gimp_config: bool | None = None
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
-        if not line.startswith("filesystems="):
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1].strip()
+            continue
+        if current_section != "Context" or not line.startswith("filesystems="):
             continue
         for item in line.split("=", 1)[1].split(";"):
             entry = item.strip()
@@ -117,12 +124,21 @@ def _flatpak_uses_host_xdg_config(
             negated = entry.startswith("!")
             spec = entry[1:] if negated else entry
             if ":" in spec:
-                path_part, mode_part = spec.rsplit(":", 1)
+                path_part, maybe_mode = spec.rsplit(":", 1)
+                if maybe_mode in ("ro", "rw", "create"):
+                    mode_part = maybe_mode
+                else:
+                    path_part, mode_part = spec, "rw"
             else:
                 path_part, mode_part = spec, "rw"
-            if path_part.rstrip("/") in ("xdg-config/GIMP", "xdg-config"):
-                uses_host = not negated and mode_part != "ro"
-    return uses_host
+            normalized_path = path_part.rstrip("/")
+            if normalized_path == "xdg-config/GIMP":
+                specific_gimp_config = not negated and mode_part != "ro"
+            elif normalized_path == "xdg-config":
+                general_xdg_config = not negated and mode_part != "ro"
+    if specific_gimp_config is not None:
+        return specific_gimp_config
+    return bool(general_xdg_config)
 
 
 def _probe_version(cmd: list[str], runner: Callable[..., subprocess.CompletedProcess[str]]) -> str | None:
@@ -156,22 +172,26 @@ def detect_gimp_installations(
     override = os.environ.get("GIMP_MCP_GIMP_BIN") if env_override is None else env_override
     if override:
         ver = _probe_version([override, "--version"], runner)
-        results.append(
-            GimpInstallation(
-                kind="native",
-                command=(override,),
-                version=ver,
-                config_base=_default_native_config_base(plat, home),
+        if ver is not None and ver.startswith("3."):
+            results.append(
+                GimpInstallation(
+                    kind="native",
+                    command=(override,),
+                    version=ver,
+                    config_base=_default_native_config_base(plat, home),
+                )
             )
-        )
         return results
 
     native_candidates = ["gimp-3.2", "gimp-3.0", "gimp-3", "gimp"]
     seen_bins: set[str] = set()
     for name in native_candidates:
         resolved = which(name)
-        if resolved and resolved not in seen_bins:
-            seen_bins.add(resolved)
+        if resolved:
+            real_bin = os.path.realpath(resolved)
+            if real_bin in seen_bins:
+                continue
+            seen_bins.add(real_bin)
             ver = _probe_version([resolved, "--version"], runner)
             if ver is not None and ver.startswith("3."):
                 results.append(
@@ -188,16 +208,19 @@ def detect_gimp_installations(
             Path("/Applications/GIMP.app/Contents/MacOS/gimp"),
             Path("/Applications/GIMP-3.app/Contents/MacOS/gimp"),
         ):
-            if app_bin.is_file() and str(app_bin) not in seen_bins:
+            real_app = os.path.realpath(str(app_bin))
+            if app_bin.is_file() and real_app not in seen_bins:
+                seen_bins.add(real_app)
                 ver = _probe_version([str(app_bin), "--version"], runner)
-                results.append(
-                    GimpInstallation(
-                        kind="native",
-                        command=(str(app_bin),),
-                        version=ver,
-                        config_base=_default_native_config_base(plat, home),
+                if ver is not None and ver.startswith("3."):
+                    results.append(
+                        GimpInstallation(
+                            kind="native",
+                            command=(str(app_bin),),
+                            version=ver,
+                            config_base=_default_native_config_base(plat, home),
+                        )
                     )
-                )
 
     if plat == "win32":
         prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
@@ -205,16 +228,19 @@ def detect_gimp_installations(
             exe = folder / "bin" / "gimp-3.exe"
             if not exe.is_file():
                 exe = folder / "bin" / "gimp.exe"
-            if exe.is_file() and str(exe) not in seen_bins:
+            real_exe = os.path.realpath(str(exe))
+            if exe.is_file() and real_exe not in seen_bins:
+                seen_bins.add(real_exe)
                 ver = _probe_version([str(exe), "--version"], runner)
-                results.append(
-                    GimpInstallation(
-                        kind="native",
-                        command=(str(exe),),
-                        version=ver,
-                        config_base=_default_native_config_base(plat, home),
+                if ver is not None and ver.startswith("3."):
+                    results.append(
+                        GimpInstallation(
+                            kind="native",
+                            command=(str(exe),),
+                            version=ver,
+                            config_base=_default_native_config_base(plat, home),
+                        )
                     )
-                )
 
     if plat.startswith("linux") and which("flatpak"):
         try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from .client import BridgeClient
@@ -149,8 +150,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "lock_alpha": {"type": "boolean"},
                 "lock_content": {"type": "boolean"},
                 "position": {"type": "integer", "minimum": 0},
-                "scale_width": {"type": "integer", "minimum": 1},
-                "scale_height": {"type": "integer", "minimum": 1},
+                "scale_width": {"type": "integer", "minimum": 1, "maximum": 32768},
+                "scale_height": {"type": "integer", "minimum": 1, "maximum": 32768},
             },
             "additionalProperties": False,
         },
@@ -242,7 +243,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "filter_apply",
-        "description": "Apply a friendly preset filter (gaussian_blur, unsharp_mask, drop_shadow, vignette, sepia, pixelize, etc.) or any raw GEGL operation (e.g. 'gegl:gaussian-blur'). Non-destructive by default.",
+        "description": "Apply a friendly preset filter (gaussian_blur, unsharp_mask, drop_shadow, vignette, sepia, pixelize, etc.) or an allowlisted pure image-processing GEGL operation (e.g. 'gegl:gaussian-blur'). Non-destructive by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -350,7 +351,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "gimp_batch",
-        "description": "Execute multiple tool calls atomically in a single round-trip and single GIMP undo group. Supports '$steps[i].field' reference substitution across steps.",
+        "description": "Execute multiple tool calls in a single round-trip and GIMP undo group. Supports '$steps[i].field' reference substitution across steps. Atomic rollback covers in-place mutations to the single top-level image_id only (not disk exports or image create/open/close).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -406,6 +407,70 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in TOOL_DEFINITIONS)
+_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool["name"]: tool["inputSchema"] for tool in TOOL_DEFINITIONS}
+
+
+def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Lightweight stdlib-only validator enforcing TOOL_DEFINITIONS inputSchema rules."""
+    expected_type = schema.get("type")
+    if expected_type == "object":
+        if not isinstance(value, dict):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be an object")
+        for req_key in schema.get("required", ()):
+            if req_key not in value:
+                raise BridgeError(ERR_INVALID_ARG, f"{path}.{req_key} is required")
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for key in value:
+                if key not in props:
+                    raise BridgeError(ERR_INVALID_ARG, f"Unexpected argument '{path}.{key}'")
+        for key, item_val in value.items():
+            if key in props:
+                validate_against_schema(item_val, props[key], f"{path}.{key}")
+    elif expected_type == "array":
+        if not isinstance(value, list):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be an array")
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must have at least {schema['minItems']} items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must have at most {schema['maxItems']} items")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, entry in enumerate(value):
+                validate_against_schema(entry, item_schema, f"{path}[{idx}]")
+    elif expected_type == "string":
+        if not isinstance(value, str):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be a string")
+    elif expected_type == "boolean":
+        if not isinstance(value, bool):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be a boolean")
+    elif expected_type == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be an integer")
+        if "minimum" in schema and value < schema["minimum"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be >= {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be <= {schema['maximum']}")
+    elif expected_type == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be a finite number")
+        try:
+            fval = float(value)
+        except OverflowError as exc:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be a finite number") from exc
+        if not math.isfinite(fval):
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be a finite number")
+        if "minimum" in schema and fval < schema["minimum"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be >= {schema['minimum']}")
+        if "maximum" in schema and fval > schema["maximum"]:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be <= {schema['maximum']}")
+
+    if "enum" in schema:
+        allowed = schema["enum"]
+        # Avoid Python's True == 1 / False == 0 matching integer enums.
+        matched = any(type(value) is type(opt) and value == opt for opt in allowed)
+        if not matched:
+            raise BridgeError(ERR_INVALID_ARG, f"{path} must be one of {allowed!r}")
 
 
 def format_tool_result(tool_name: str, result: Any) -> list[dict[str, Any]]:
@@ -453,6 +518,7 @@ def execute_tool(client: BridgeClient, tool_name: str, arguments: Any) -> dict[s
     args = arguments if arguments is not None else {}
     if not isinstance(args, dict):
         raise BridgeError(ERR_INVALID_ARG, "Tool arguments must be a JSON object")
+    validate_against_schema(args, _TOOL_SCHEMAS[tool_name])
 
     try:
         result = client.call(tool_name, args)

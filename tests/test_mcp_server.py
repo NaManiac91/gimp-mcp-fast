@@ -119,3 +119,62 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(responses[0]["error"]["code"], -32600)
         self.assertEqual(responses[1]["error"]["code"], -32600)
         self.assertEqual(responses[2]["error"]["code"], ERR_PARSE)
+
+    def test_requires_initialization_and_validates_tool_schema_and_sanitizes_internal_error(self) -> None:
+        server = McpStdioServer(StubClient())  # type: ignore[arg-type]
+        # Before initialization, tools/list and tools/call are rejected.
+        resp_pre = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertIsNotNone(resp_pre)
+        self.assertEqual(resp_pre["error"]["code"], -32600)
+
+        server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
+        server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # Schema validation rejects bool-as-int, oversize scale_width, and unknown properties.
+        for bad_args in (
+            {"width": True},
+            {"extra": 1},
+        ):
+            r = server.handle_message(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "image_create", "arguments": bad_args}}
+            )
+            self.assertEqual(r["error"]["code"], ERR_INVALID_PARAMS)
+
+        r_scale = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "layer_update", "arguments": {"scale_width": 99999, "scale_height": 10}},
+            }
+        )
+        self.assertEqual(r_scale["error"]["code"], ERR_INVALID_PARAMS)
+
+        # Internal exception message is sanitized.
+        class BoomClient(StubClient):
+            def call(self, cmd: str, params: dict[str, Any] | None = None) -> Any:
+                raise RuntimeError("secret-internal-detail")
+
+        boom_server = McpStdioServer(BoomClient())  # type: ignore[arg-type]
+        raw = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gimp_status", "arguments": {}}}),
+            ]
+        ) + "\n"
+        out = io.StringIO()
+        boom_server.serve(stdin=io.StringIO(raw), stdout=out)
+        responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(responses[1]["error"]["code"], -32603)
+        self.assertEqual(responses[1]["error"]["message"], "Internal server error")
+        self.assertNotIn("secret-internal-detail", out.getvalue())
+
+        # Byte-bounded UTF-8 line limit rejects oversized multi-byte line.
+        from gimp_mcp_fast.protocol import MAX_FRAME_BYTES
+
+        big_multibyte = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"s":"' + ("é" * (MAX_FRAME_BYTES // 2 + 100)) + '"}}\n'
+        out_big = io.StringIO()
+        server.serve(stdin=io.StringIO(big_multibyte), stdout=out_big)
+        resp_big = json.loads(out_big.getvalue().strip())
+        self.assertEqual(resp_big["error"]["code"], -32600)

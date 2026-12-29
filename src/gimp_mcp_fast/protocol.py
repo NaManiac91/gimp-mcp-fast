@@ -7,10 +7,14 @@ plug-ins directory alongside the bridge plugin without external dependencies.
 from __future__ import annotations
 
 import json
+import math
+import re
 import socket
 import struct
 import time
 from typing import Any
+
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB hard safety cap
@@ -53,8 +57,11 @@ class ProtocolError(BridgeError):
         super().__init__(ERR_PROTOCOL, message)
 
 
-def _reject_non_finite_constant(token: str) -> Any:
+def reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+_reject_non_finite_constant = reject_non_finite_constant
 
 
 def encode_frame(payload: dict[str, Any], max_bytes: int = MAX_FRAME_BYTES) -> bytes:
@@ -196,15 +203,12 @@ def parse_color(value: Any) -> tuple[float, float, float, float]:
             hx = text[1:]
             if len(hx) in (3, 4):
                 hx = "".join(ch * 2 for ch in hx)
-            if len(hx) not in (6, 8):
+            if len(hx) not in (6, 8) or not _HEX_RE.fullmatch(hx):
                 raise BridgeError(ERR_INVALID_ARG, f"Invalid hex color: {value!r}")
-            try:
-                r = int(hx[0:2], 16) / 255.0
-                g = int(hx[2:4], 16) / 255.0
-                b = int(hx[4:6], 16) / 255.0
-                a = int(hx[6:8], 16) / 255.0 if len(hx) == 8 else 1.0
-            except ValueError as exc:
-                raise BridgeError(ERR_INVALID_ARG, f"Invalid hex color: {value!r}") from exc
+            r = int(hx[0:2], 16) / 255.0
+            g = int(hx[2:4], 16) / 255.0
+            b = int(hx[4:6], 16) / 255.0
+            a = int(hx[6:8], 16) / 255.0 if len(hx) == 8 else 1.0
             return (r, g, b, a)
         if text.startswith(("rgb(", "rgba(")) and text.endswith(")"):
             inner = text[text.index("(") + 1 : -1]
@@ -213,8 +217,10 @@ def parse_color(value: Any) -> tuple[float, float, float, float]:
                 raise BridgeError(ERR_INVALID_ARG, f"Invalid rgb/rgba color: {value!r}")
             try:
                 nums = [float(p) for p in parts]
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise BridgeError(ERR_INVALID_ARG, f"Invalid rgb/rgba color: {value!r}") from exc
+            if any(not math.isfinite(c) for c in nums):
+                raise BridgeError(ERR_INVALID_ARG, f"Invalid rgb/rgba color: {value!r}")
             r, g, b = _normalize_rgb(nums)
             a = nums[3] if len(nums) == 4 else 1.0
             if a > 1.0:
@@ -223,10 +229,14 @@ def parse_color(value: Any) -> tuple[float, float, float, float]:
         raise BridgeError(ERR_INVALID_ARG, f"Unsupported color format: {value!r}")
 
     if isinstance(value, (list, tuple)) and len(value) in (3, 4):
+        if any(isinstance(c, bool) for c in value):
+            raise BridgeError(ERR_INVALID_ARG, f"Invalid color sequence: {value!r}")
         try:
             nums = [float(c) for c in value]
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise BridgeError(ERR_INVALID_ARG, f"Invalid color sequence: {value!r}") from exc
+        if any(not math.isfinite(c) for c in nums):
+            raise BridgeError(ERR_INVALID_ARG, f"Invalid color sequence: {value!r}")
         r, g, b = _normalize_rgb(nums)
         a = nums[3] if len(nums) == 4 else 1.0
         if a > 1.0:
@@ -245,6 +255,6 @@ def srgb_to_linear(channel: float) -> float:
 
 def _clamp_rgba(r: float, g: float, b: float, a: float, raw: Any) -> tuple[float, float, float, float]:
     vals = (r, g, b, a)
-    if any(not (0.0 <= c <= 1.0) for c in vals):
+    if any(not math.isfinite(c) or not (0.0 <= c <= 1.0) for c in vals):
         raise BridgeError(ERR_INVALID_ARG, f"Color channels out of range: {raw!r}")
     return vals

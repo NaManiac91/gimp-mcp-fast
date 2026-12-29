@@ -113,3 +113,157 @@ class ClientServerTests(unittest.TestCase):
         cmd_n, _ = build_headless_command(native, runtime_dir=self.rdir / "rt")
         self.assertEqual(cmd_n[0], "gimp-3.2")
         self.assertIn("-i", cmd_n)
+
+    def test_headless_sanitizes_env_and_validates_flatpak_paths(self) -> None:
+        from unittest import mock
+
+        fp = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.rdir)
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret", "AWS_SECRET_ACCESS_KEY": "aws-secret"}, clear=False):
+            cmd, env = build_headless_command(
+                fp,
+                runtime_dir=self.rdir / "rt",
+                allowed_roots=str(self.rdir / "allowed"),
+            )
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertTrue(any(arg == f"--filesystem={(self.rdir / 'allowed').resolve()}:rw" for arg in cmd))
+
+        with self.assertRaises(BridgeError):
+            build_headless_command(fp, runtime_dir=self.rdir / "bad:path")
+
+    def test_server_lock_auth_reset_version_surrogate_and_idle_timeout(self) -> None:
+        import socket
+        from gimp_mcp_fast.protocol import (
+            ERR_PROTOCOL,
+            make_request,
+            read_frame,
+            write_frame,
+        )
+        from gimp_mcp_fast.security import write_state_file
+
+        # Second server in same runtime_dir is blocked by lockfile and does not clobber first.
+        server, state, thread = self._start_server("tcp")
+        try:
+            second = BridgeServer(BridgeRouter(FakeBackend(), mode="live"), runtime_dir=self.rdir, transport="tcp")
+            with self.assertRaises(BridgeError):
+                second.start()
+            second.stop()
+            # First server still responds normally.
+            client = BridgeClient(runtime_dir=self.rdir, mode="live")
+            try:
+                self.assertTrue(client.call("ping")["pong"])
+                # TCP state without token rejected
+                with self.assertRaises(BridgeError) as no_tok:
+                    client.call_direct({**state, "token": ""}, "ping")
+                self.assertEqual(no_tok.exception.code, ERR_AUTH)
+                # Unix socket outside runtime_dir rejected
+                with self.assertRaises(BridgeError) as bad_sock:
+                    client.call_direct({"transport": "unix", "path": "/tmp/elsewhere.sock"}, "ping")
+                self.assertEqual(bad_sock.exception.code, "PERMISSION_DENIED")
+            finally:
+                client.close()
+
+            # Raw socket tests: UTF-16 surrogate token, bad protocol version, falsy params, auth reset.
+            import struct
+
+            with socket.create_connection((state["host"], state["port"]), timeout=3.0) as sock:
+                # UTF-16 surrogate token rejected cleanly without crashing server thread.
+                sur_body = b'{"v":1,"id":1,"cmd":"ping","params":{},"token":"\\ud800"}'
+                sock.sendall(struct.pack(">I", len(sur_body)) + sur_body)
+                resp_sur = read_frame(sock, timeout=3.0)
+                self.assertFalse(resp_sur["ok"])
+                self.assertEqual(resp_sur["error"]["code"], ERR_AUTH)
+
+                # Authenticate properly.
+                write_frame(sock, make_request(2, "ping", {}, token=state["token"]))
+                self.assertTrue(read_frame(sock, timeout=3.0)["ok"])
+
+                # Wrong protocol version rejected.
+                write_frame(sock, {"v": 99, "id": 3, "cmd": "ping", "params": {}, "token": state["token"]})
+                resp_v = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp_v["error"]["code"], ERR_PROTOCOL)
+
+                # Falsy non-dict params rejected.
+                write_frame(sock, {"v": 1, "id": 4, "cmd": "ping", "params": [], "token": state["token"]})
+                resp_p = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp_p["error"]["code"], ERR_PROTOCOL)
+
+                # Auth failure after auth drops authenticated state (oversized frame gets rejected).
+                write_frame(sock, make_request(5, "ping", {}, token="wrong"))
+                self.assertEqual(read_frame(sock, timeout=3.0)["error"]["code"], ERR_AUTH)
+                write_frame(sock, make_request(6, "ping", {"pad": "x" * 9000}, token=state["token"]))
+                resp_big = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp_big["error"]["code"], ERR_PROTOCOL)
+        finally:
+            server.stop()
+            thread.join(timeout=2.0)
+
+        # Idle timeout closes cleanly without sending unsolicited ERR_TIMEOUT frame.
+        short_server = BridgeServer(
+            BridgeRouter(FakeBackend(), mode="live"),
+            runtime_dir=self.rdir,
+            transport="tcp",
+            command_timeout=0.3,
+        )
+        short_state = short_server.start()
+        short_thread = threading.Thread(target=short_server.serve_main_thread, daemon=True)
+        short_thread.start()
+        try:
+            with socket.create_connection((short_state["host"], short_state["port"]), timeout=3.0) as sock:
+                write_frame(sock, make_request(1, "ping", {}, token=short_state["token"]))
+                self.assertTrue(read_frame(sock, timeout=3.0)["ok"])
+                with self.assertRaises(EOFError):
+                    read_frame(sock, timeout=2.0)
+        finally:
+            short_server.stop()
+            short_thread.join(timeout=2.0)
+
+        # Mismatched response id raises ProtocolError in BridgeClient.
+        if supports_unix_socket(self.rdir / "bridge.sock"):
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock_path = self.rdir / "bridge.sock"
+            srv_sock.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv_sock.listen(1)
+            write_state_file(self.rdir / "bridge.json", {"transport": "unix", "path": str(sock_path), "mode": "live", "token": None})
+
+            def _bad_id_server() -> None:
+                conn, _ = srv_sock.accept()
+                try:
+                    read_frame(conn, timeout=2.0)
+                    write_frame(conn, {"v": 1, "id": 999, "ok": True, "result": {"pong": True}})
+                finally:
+                    conn.close()
+                    srv_sock.close()
+
+            t = threading.Thread(target=_bad_id_server, daemon=True)
+            t.start()
+            bad_client = BridgeClient(runtime_dir=self.rdir, mode="live")
+            try:
+                with self.assertRaises(BridgeError) as id_ctx:
+                    bad_client.call("ping")
+                self.assertEqual(id_ctx.exception.code, ERR_PROTOCOL)
+            finally:
+                bad_client.close()
+                t.join(timeout=2.0)
+
+        # Untrusted live_runtime_dir (0755) fails loudly on POSIX.
+        if os.name == "posix":
+            loose = self.rdir / "loose_rt"
+            loose.mkdir(mode=0o755)
+            os.chmod(loose, 0o755)
+            loose_client = BridgeClient(runtime_dir=loose, mode="live")
+            try:
+                with self.assertRaises(BridgeError) as perm_ctx:
+                    loose_client.call("ping")
+                self.assertEqual(perm_ctx.exception.code, "PERMISSION_DENIED")
+            finally:
+                loose_client.close()
+
+            # Constructing BridgeClient for a nonexistent runtime dir must not pre-create it with 0755.
+            fresh = self.rdir / "fresh_rt"
+            fresh_client = BridgeClient(runtime_dir=fresh, mode="auto")
+            try:
+                self.assertFalse(fresh.exists())
+            finally:
+                fresh_client.close()

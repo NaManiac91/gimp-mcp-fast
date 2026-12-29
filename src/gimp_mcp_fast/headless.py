@@ -31,6 +31,70 @@ from .security import (
 
 DEFAULT_START_TIMEOUT = 45.0
 DEFAULT_IDLE_TIMEOUT = 900.0
+DEFAULT_COMMAND_TIMEOUT = 120.0
+
+# Minimal allowlist of host environment variables forwarded to headless GIMP.
+_ALLOWED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "TERM",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_FILE",
+        "GTK_THEME",
+        "GDK_BACKEND",
+        "BABL_PATH",
+        "GEGL_PATH",
+        "GIMP3_DIRECTORY",
+        "SYSTEMROOT",
+        "WINDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PATHEXT",
+        "COMSPEC",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+)
+
+
+def _sanitized_base_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        if key in _ALLOWED_ENV_KEYS or key.upper() in _ALLOWED_ENV_KEYS or key.startswith("LC_"):
+            env[key] = val
+    return env
+
+
+def _append_flatpak_filesystem(cmd: list[str], path_str: str, mode: str) -> None:
+    if path_str.startswith("/tmp/"):
+        return
+    if any(ch in path_str for ch in (":", ";", "\n", "\r", "\x00")):
+        raise BridgeError(
+            ERR_INVALID_ARG,
+            f"Flatpak filesystem path contains unsupported separator character: {path_str!r}",
+        )
+    cmd.append(f"--filesystem={path_str}:{mode}")
 
 
 def _package_src_root() -> Path:
@@ -45,24 +109,29 @@ def build_headless_command(
     src_root: Path | None = None,
     transport: str = "auto",
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+    command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
     profile_dir: Path | None = None,
     allowed_roots: str | None = None,
     output_dir: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build the subprocess argv and env for starting a headless GIMP bridge."""
+    """Build the subprocess argv and sanitized env for starting a headless GIMP bridge."""
     timeout_val = float(idle_timeout)
     if not math.isfinite(timeout_val) or timeout_val <= 0:
         raise BridgeError(ERR_INVALID_ARG, "idle_timeout must be a positive finite number")
+    cmd_timeout_val = float(command_timeout)
+    if not math.isfinite(cmd_timeout_val) or cmd_timeout_val <= 0:
+        raise BridgeError(ERR_INVALID_ARG, "command_timeout must be a positive finite number")
 
     pkg_root = str((src_root or _package_src_root()).resolve())
     rdir = str(runtime_dir.resolve())
     bootstrap = (
         f"import sys; sys.path.insert(0, {pkg_root!r}); "
         f"from gimp_mcp_fast.plugin.gimp_mcp_fast_plugin import run_headless_server; "
-        f"run_headless_server(runtime_dir={rdir!r}, transport={transport!r}, idle_timeout={timeout_val!r})"
+        f"run_headless_server(runtime_dir={rdir!r}, transport={transport!r}, "
+        f"idle_timeout={timeout_val!r}, command_timeout={cmd_timeout_val!r})"
     )
 
-    env = os.environ.copy()
+    env = _sanitized_base_env()
     env["GIMP_MCP_RUNTIME_DIR"] = rdir
     if profile_dir is not None:
         env["GIMP3_DIRECTORY"] = str(profile_dir.resolve())
@@ -81,20 +150,22 @@ def build_headless_command(
             *installation.command[:2],  # "flatpak", "run"
             f"--env=GIMP_MCP_RUNTIME_DIR={rdir}",
         ]
-        # Ensure custom runtime/profile/output paths are reachable even in stricter sandboxes.
-        if not rdir.startswith("/tmp/"):
-            cmd.append(f"--filesystem={rdir}:create")
+        # Ensure custom runtime/profile/output/allowed_roots paths are reachable in stricter sandboxes.
+        _append_flatpak_filesystem(cmd, rdir, "create")
         if profile_dir is not None:
             pdir = str(profile_dir.resolve())
             cmd.append(f"--env=GIMP3_DIRECTORY={pdir}")
-            if not pdir.startswith("/tmp/"):
-                cmd.append(f"--filesystem={pdir}:create")
+            _append_flatpak_filesystem(cmd, pdir, "create")
         if roots_env:
             cmd.append(f"--env={ALLOWED_ROOTS_ENV}={roots_env}")
+            for entry in roots_env.split(os.pathsep):
+                cleaned = entry.strip()
+                if cleaned:
+                    root_resolved = str(Path(cleaned).expanduser().resolve(strict=False))
+                    _append_flatpak_filesystem(cmd, root_resolved, "rw")
         if out_resolved is not None:
             cmd.append(f"--env={OUTPUT_DIR_ENV}={out_resolved}")
-            if not out_resolved.startswith("/tmp/"):
-                cmd.append(f"--filesystem={out_resolved}:create")
+            _append_flatpak_filesystem(cmd, out_resolved, "create")
         cmd.extend(installation.command[2:])  # "org.gimp.GIMP"
     else:
         cmd = list(installation.command)
@@ -128,13 +199,15 @@ class HeadlessWorker:
         installation: GimpInstallation | None = None,
         transport: str = "auto",
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+        command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
         profile_dir: Path | None = None,
     ) -> None:
-        self.runtime_dir = ensure_private_dir(runtime_dir)
+        self.runtime_dir = runtime_dir
         self.state_path = self.runtime_dir / STATE_FILENAME
         self.installation = installation
         self.transport = transport
         self.idle_timeout = idle_timeout
+        self.command_timeout = command_timeout
         self.profile_dir = profile_dir
         self._proc: subprocess.Popen[bytes] | None = None
         self._logs: collections.deque[str] = collections.deque(maxlen=200)
@@ -208,6 +281,8 @@ class HeadlessWorker:
                     "No GIMP 3.x installation found (checked native binaries and Flatpak org.gimp.GIMP)",
                 )
 
+            self.runtime_dir = ensure_private_dir(self.runtime_dir)
+            self.state_path = self.runtime_dir / STATE_FILENAME
             remove_file_quietly(self.state_path)
             with self._log_lock:
                 self._logs.clear()
@@ -216,6 +291,7 @@ class HeadlessWorker:
                 runtime_dir=self.runtime_dir,
                 transport=self.transport,
                 idle_timeout=self.idle_timeout,
+                command_timeout=self.command_timeout,
                 profile_dir=self.profile_dir,
             )
             proc = subprocess.Popen(
@@ -226,39 +302,49 @@ class HeadlessWorker:
                 env=env,
             )
             self._proc = proc
-            if not self._atexit_registered:
-                atexit.register(_stop_weak_worker, weakref.ref(self))
-                self._atexit_registered = True
+            try:
+                if not self._atexit_registered:
+                    atexit.register(_stop_weak_worker, weakref.ref(self))
+                    self._atexit_registered = True
 
-            self._drain_threads.clear()
-            for stream, label in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
-                if stream is not None:
-                    t = threading.Thread(
-                        target=self._drain_stream,
-                        args=(stream, label),
-                        name=f"gimp-headless-{label}",
-                        daemon=True,
-                    )
-                    t.start()
-                    self._drain_threads.append(t)
+                self._drain_threads.clear()
+                for stream, label in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+                    if stream is not None:
+                        t = threading.Thread(
+                            target=self._drain_stream,
+                            args=(stream, label),
+                            name=f"gimp-headless-{label}",
+                            daemon=True,
+                        )
+                        t.start()
+                        self._drain_threads.append(t)
 
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    code = proc.returncode
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        code = proc.returncode
+                        self._proc = None
+                        threads = list(self._drain_threads)
+                        self._drain_threads.clear()
+                        break
+                    state = read_state_file(self.state_path)
+                    if state is not None:
+                        # On Flatpak the subprocess PID is the host wrapper, not GIMP's sandbox PID.
+                        if inst.kind != "native" or state.get("pid") == proc.pid:
+                            return state
+                    time.sleep(0.05)
+                else:
+                    timed_out_proc = proc
                     self._proc = None
-                    threads = list(self._drain_threads)
-                    self._drain_threads.clear()
-                    break
-                state = read_state_file(self.state_path)
-                if state is not None:
-                    return state
-                time.sleep(0.05)
-            else:
-                timed_out_proc = proc
+                    code = None
+                    threads = []
+            except Exception:
                 self._proc = None
-                code = None
-                threads = []
+                self._terminate_proc(proc)
+                for t in list(self._drain_threads):
+                    t.join(timeout=0.5)
+                self._drain_threads.clear()
+                raise
 
         if timed_out_proc is not None:
             # Release self._lock before terminating/waiting to prevent deadlock.

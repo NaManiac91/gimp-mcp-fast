@@ -98,6 +98,16 @@ class ProtocolTests(unittest.TestCase):
             parse_color("not-a-color")
         with self.assertRaises(BridgeError):
             parse_color("#12")
+        with self.assertRaises(BridgeError):
+            parse_color("#-f0000")
+        with self.assertRaises(BridgeError):
+            parse_color("#+f0000")
+        with self.assertRaises(BridgeError):
+            parse_color([10**400, 0, 0])
+        with self.assertRaises(BridgeError):
+            parse_color("rgb(1e500, 0, 0)")
+        with self.assertRaises(BridgeError):
+            parse_color([True, 0, 0])
 
     def test_non_finite_and_deep_recursion_rejected(self) -> None:
         with self.assertRaises(ProtocolError):

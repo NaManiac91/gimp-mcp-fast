@@ -124,3 +124,66 @@ class SecurityTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as ctx2:
             resolve_output_path(None, default_name="../escape.xcf", output_dir=out_dir)
         self.assertEqual(ctx2.exception.code, ERR_PERMISSION_DENIED)
+        with self.assertRaises(BridgeError) as ctx3:
+            resolve_output_path(123, output_dir=out_dir)  # type: ignore[arg-type]
+        self.assertEqual(ctx3.exception.code, ERR_INVALID_ARG)
+        with self.assertRaises(BridgeError) as ctx4:
+            resolve_output_path(None, default_name="bad\x00.xcf", output_dir=out_dir)
+        self.assertEqual(ctx4.exception.code, ERR_INVALID_ARG)
+
+    def test_verify_token_handles_utf16_surrogates(self) -> None:
+        tok = generate_token()
+        self.assertFalse(verify_token("\ud800", tok))
+        self.assertFalse(verify_token(tok, "\ud800"))
+        self.assertFalse(verify_token(123, tok))  # type: ignore[arg-type]
+
+    def test_ensure_private_dir_and_read_state_file_reject_symlinks_perms_and_oversize(self) -> None:
+        from gimp_mcp_fast.security import MAX_STATE_FILE_BYTES, validate_existing_private_dir
+
+        if os.name != "posix":
+            self.skipTest("POSIX-specific symlink/permission checks")
+
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir(mode=0o700)
+        link_dir = self.root / "link_dir"
+        link_dir.symlink_to(real_dir)
+        with self.assertRaises(BridgeError) as ctx:
+            ensure_private_dir(link_dir)
+        self.assertEqual(ctx.exception.code, ERR_PERMISSION_DENIED)
+
+        broken_link = self.root / "broken_link"
+        broken_link.symlink_to(self.root / "nonexistent_target")
+        with self.assertRaises(BridgeError) as ctx_b:
+            ensure_private_dir(broken_link)
+        self.assertEqual(ctx_b.exception.code, ERR_PERMISSION_DENIED)
+
+        loose_dir = self.root / "loose_dir"
+        loose_dir.mkdir(mode=0o755)
+        os.chmod(loose_dir, 0o755)
+        with self.assertRaises(BridgeError) as ctx_l:
+            validate_existing_private_dir(loose_dir)
+        self.assertEqual(ctx_l.exception.code, ERR_PERMISSION_DENIED)
+        loose_state = loose_dir / "bridge.json"
+        loose_state.write_text('{"transport":"tcp","port":1234,"token":"x"}', encoding="utf-8")
+        os.chmod(loose_state, 0o600)
+        self.assertIsNone(read_state_file(loose_state))
+
+        pdir = ensure_private_dir(self.root / "priv_state")
+        target = self.root / "other.json"
+        target.write_text('{"transport":"tcp","port":1234,"token":"x"}', encoding="utf-8")
+        os.chmod(target, 0o600)
+        link_state = pdir / "bridge.json"
+        link_state.symlink_to(target)
+        self.assertIsNone(read_state_file(link_state))
+        link_state.unlink()
+
+        link_state.write_text('{"transport":"tcp","port":1234,"token":"x"}', encoding="utf-8")
+        os.chmod(link_state, 0o644)
+        self.assertIsNone(read_state_file(link_state))
+
+        os.chmod(link_state, 0o600)
+        link_state.write_text('{"pad":"' + ("a" * MAX_STATE_FILE_BYTES) + '"}', encoding="utf-8")
+        self.assertIsNone(read_state_file(link_state))
+
+        link_state.write_text('{"port": NaN}', encoding="utf-8")
+        self.assertIsNone(read_state_file(link_state))

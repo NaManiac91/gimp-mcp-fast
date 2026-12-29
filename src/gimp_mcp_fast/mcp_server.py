@@ -99,6 +99,12 @@ class McpStdioServer:
             )
         if method == "ping":
             return _rpc_result(req_id, {})
+        if not self.initialized:
+            return _rpc_error(
+                req_id,
+                ERR_INVALID_REQUEST,
+                "Server not initialized; complete initialize handshake and send notifications/initialized first",
+            )
         if method == "tools/list":
             return _rpc_result(req_id, {"tools": TOOL_DEFINITIONS})
         if method == "tools/call":
@@ -114,56 +120,91 @@ class McpStdioServer:
         return _rpc_error(req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
 
     def serve(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
-        """Run the newline-delimited JSON-RPC loop until EOF with bounded line size."""
+        """Run the newline-delimited JSON-RPC loop until EOF with byte-bounded line size."""
         in_stream = sys.stdin if stdin is None else stdin
         out_stream = sys.stdout if stdout is None else stdout
+        bin_in = getattr(in_stream, "buffer", None) if stdin is None else None
         try:
             while True:
-                line = in_stream.readline(MAX_FRAME_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > MAX_FRAME_BYTES:
-                    # Drain rest of oversized line without buffering it in memory.
-                    if not line.endswith("\n"):
-                        while True:
-                            chunk = in_stream.readline(65536)
-                            if not chunk or chunk.endswith("\n"):
-                                break
-                    self._write_line(out_stream, _rpc_error(None, ERR_INVALID_REQUEST, "Request line exceeds size limit"))
-                    continue
-                raw = line.strip()
+                if bin_in is not None:
+                    raw_bytes = bin_in.readline(MAX_FRAME_BYTES + 1)
+                    if not raw_bytes:
+                        break
+                    if len(raw_bytes) > MAX_FRAME_BYTES:
+                        if not raw_bytes.endswith(b"\n"):
+                            while True:
+                                chunk = bin_in.readline(65536)
+                                if not chunk or chunk.endswith(b"\n"):
+                                    break
+                        if not self._write_line(
+                            out_stream,
+                            _rpc_error(None, ERR_INVALID_REQUEST, "Request line exceeds size limit"),
+                        ):
+                            break
+                        continue
+                    try:
+                        raw = raw_bytes.decode("utf-8").strip()
+                    except UnicodeDecodeError as exc:
+                        if not self._write_line(out_stream, _rpc_error(None, ERR_PARSE, f"Parse error: {exc}")):
+                            break
+                        continue
+                else:
+                    line = in_stream.readline(MAX_FRAME_BYTES + 1)
+                    if not line:
+                        break
+                    encoded_len = len(line.encode("utf-8", errors="replace"))
+                    if len(line) > MAX_FRAME_BYTES or encoded_len > MAX_FRAME_BYTES:
+                        if not line.endswith("\n"):
+                            while True:
+                                chunk = in_stream.readline(65536)
+                                if not chunk or chunk.endswith("\n"):
+                                    break
+                        if not self._write_line(
+                            out_stream,
+                            _rpc_error(None, ERR_INVALID_REQUEST, "Request line exceeds size limit"),
+                        ):
+                            break
+                        continue
+                    raw = line.strip()
                 if not raw:
                     continue
                 try:
                     msg = json.loads(raw, parse_constant=_reject_non_finite_constant)
                 except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-                    self._write_line(out_stream, _rpc_error(None, ERR_PARSE, f"Parse error: {exc}"))
+                    if not self._write_line(out_stream, _rpc_error(None, ERR_PARSE, f"Parse error: {exc}")):
+                        break
                     continue
                 if not isinstance(msg, dict):
-                    self._write_line(out_stream, _rpc_error(None, ERR_INVALID_REQUEST, "Expected JSON object"))
+                    if not self._write_line(out_stream, _rpc_error(None, ERR_INVALID_REQUEST, "Expected JSON object")):
+                        break
                     continue
                 try:
                     response = self.handle_message(msg)
-                except Exception as exc:
+                except Exception:
                     req_id = msg.get("id") if _is_valid_rpc_id(msg.get("id")) else None
-                    response = _rpc_error(req_id, ERR_INTERNAL_RPC, str(exc))
+                    response = _rpc_error(req_id, ERR_INTERNAL_RPC, "Internal server error")
                 if response is not None:
-                    self._write_line(out_stream, response)
+                    if not self._write_line(out_stream, response):
+                        break
         finally:
             self.client.close()
         return 0
 
     @staticmethod
-    def _write_line(stream: TextIO, payload: dict[str, Any]) -> None:
+    def _write_line(stream: TextIO, payload: dict[str, Any]) -> bool:
         encoding = (getattr(stream, "encoding", None) or "utf-8").lower()
         ascii_only = encoding not in ("utf-8", "utf8")
-        stream.write(
-            json.dumps(
-                payload,
-                separators=(",", ":"),
-                ensure_ascii=ascii_only,
-                allow_nan=False,
+        try:
+            stream.write(
+                json.dumps(
+                    payload,
+                    separators=(",", ":"),
+                    ensure_ascii=ascii_only,
+                    allow_nan=False,
+                )
+                + "\n"
             )
-            + "\n"
-        )
-        stream.flush()
+            stream.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False

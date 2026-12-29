@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,14 +26,16 @@ from . import __version__
 from .client import BridgeClient
 from .discovery import GimpInstallation, detect_gimp_installations, pick_primary_installation
 from .mcp_server import McpStdioServer
-from .protocol import BridgeError
+from .protocol import BridgeError, ERR_INVALID_ARG, ERR_PERMISSION_DENIED
 from .security import (
     OUTPUT_DIR_ENV,
     STATE_FILENAME,
     get_output_dir,
     get_runtime_dir,
     read_state_file,
+    remove_file_quietly,
     supports_unix_socket,
+    validate_existing_private_dir,
 )
 
 _LAUNCHER_TEMPLATE = """#!/usr/bin/env python3
@@ -61,33 +65,67 @@ _COPY_FILES = (
 )
 
 
+def _atomic_write_bytes(dst: Path, data: bytes, mode: int = 0o644) -> None:
+    if dst.is_symlink():
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Refusing to overwrite symlink '{dst}'")
+    fd, tmp_name = tempfile.mkstemp(prefix=".gimp-inst-", suffix=".tmp", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            count = os.write(fd, view[written:])
+            if count <= 0:
+                raise OSError(f"Short write to '{tmp_path}'")
+            written += count
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, dst)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        remove_file_quietly(tmp_path)
+        raise
+
+
 def install_plugin_to(target_dir: Path, *, package_dir: Path | None = None) -> Path:
-    """Copy the self-contained stdlib-only plugin bundle into ``target_dir``."""
+    """Copy the self-contained stdlib-only plugin bundle into ``target_dir`` without following symlinks."""
     pkg = package_dir or Path(__file__).resolve().parent
+    if target_dir.is_symlink():
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Refusing to install into symlink '{target_dir}'")
     target_dir.mkdir(parents=True, exist_ok=True)
     bundle_root = target_dir / "gimp_mcp_fast"
+    if bundle_root.is_symlink():
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Refusing to write into symlink '{bundle_root}'")
     for rel in _COPY_FILES:
         src = pkg / rel
         dst = bundle_root / rel
+        if dst.parent.is_symlink():
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Refusing to write into symlink '{dst.parent}'")
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
 
     launcher = target_dir / "gimp-mcp-fast.py"
-    launcher.write_text(_LAUNCHER_TEMPLATE, encoding="utf-8")
-    if os.name == "posix":
-        os.chmod(launcher, 0o755)
+    _atomic_write_bytes(launcher, _LAUNCHER_TEMPLATE.encode("utf-8"), mode=0o755)
     return launcher
 
 
 def uninstall_plugin_from(target_dir: Path) -> bool:
-    """Remove an installed plugin directory only if it contains our marker entrypoint."""
-    if not target_dir.exists():
+    """Remove an installed plugin directory only if it is a real dir containing our marker entrypoint."""
+    if not os.path.lexists(target_dir):
         return False
-    marker = target_dir / "gimp-mcp-fast.py"
-    if not marker.is_file():
+    if target_dir.is_symlink() or not target_dir.is_dir():
         raise BridgeError(
-            "PERMISSION_DENIED",
-            f"Refusing to remove '{target_dir}': missing gimp-mcp-fast.py marker file",
+            ERR_PERMISSION_DENIED,
+            f"Refusing to remove '{target_dir}': not a real directory",
+        )
+    marker = target_dir / "gimp-mcp-fast.py"
+    if marker.is_symlink() or not marker.is_file():
+        raise BridgeError(
+            ERR_PERMISSION_DENIED,
+            f"Refusing to remove '{target_dir}': missing real gimp-mcp-fast.py marker file",
         )
     shutil.rmtree(target_dir)
     return True
@@ -137,6 +175,8 @@ def _resolve_target_plugin_dir(explicit: str | None) -> tuple[Path, GimpInstalla
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise BridgeError(ERR_INVALID_ARG, "--timeout must be a positive finite number")
     runtime_dir = Path(args.runtime_dir).expanduser() if args.runtime_dir else None
     profile_dir = Path(args.profile_dir).expanduser() if args.profile_dir else None
     client = BridgeClient(
@@ -174,13 +214,22 @@ def _cmd_uninstall_plugin(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     installs = detect_gimp_installations()
     rdir = get_runtime_dir(args.runtime_dir)
-    state = read_state_file(rdir / STATE_FILENAME)
+    runtime_dir_safe = True
+    runtime_dir_error: str | None = None
+    state: dict[str, Any] | None = None
+    try:
+        validate_existing_private_dir(rdir)
+        state = read_state_file(rdir / STATE_FILENAME)
+    except BridgeError as exc:
+        runtime_dir_safe = False
+        runtime_dir_error = exc.message
     out_dir = get_output_dir()
-    report = {
+    report: dict[str, Any] = {
         "version": __version__,
         "python": sys.version.split()[0],
         "unix_socket_supported": supports_unix_socket(rdir / "bridge.sock"),
         "runtime_dir": str(rdir),
+        "runtime_dir_safe": runtime_dir_safe,
         "output_dir": str(out_dir) if out_dir is not None else None,
         "live_bridge_state_present": state is not None,
         "live_bridge_transport": state.get("transport") if state else None,
@@ -196,8 +245,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             for inst in installs
         ],
     }
+    if runtime_dir_error is not None:
+        report["runtime_dir_error"] = runtime_dir_error
     print(json.dumps(report, indent=2))
-    return 0
+    return 0 if runtime_dir_safe else 1
 
 
 def _cmd_config(args: argparse.Namespace) -> int:
@@ -225,48 +276,53 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         def list_images(self) -> list[dict[str, Any]]:
             return []
 
-    rdir = get_runtime_dir(args.runtime_dir)
-    server = BridgeServer(
-        BridgeRouter(_NoopBackend(), mode="bench"),  # type: ignore[arg-type]
-        runtime_dir=rdir,
-        transport=args.transport,
-        write_discovery=True,
-    )
-    state = server.start()
+    import contextlib
     import threading
 
-    thread = threading.Thread(target=server.serve_main_thread, daemon=True)
-    thread.start()
-    client = BridgeClient(runtime_dir=rdir, mode="live")
-    try:
-        # Warm-up persistent socket connection
-        client.call("ping")
-        iterations = max(1, int(args.iterations))
-        samples_ms: list[float] = []
-        for _ in range(iterations):
-            t0 = time.perf_counter()
-            client.call("ping")
-            samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        samples_ms.sort()
-        avg = sum(samples_ms) / len(samples_ms)
-        p95 = samples_ms[min(len(samples_ms) - 1, int(round(0.95 * (len(samples_ms) - 1))))]
-        print(
-            json.dumps(
-                {
-                    "transport": state["transport"],
-                    "iterations": iterations,
-                    "min_ms": round(samples_ms[0], 3),
-                    "avg_ms": round(avg, 3),
-                    "p95_ms": round(p95, 3),
-                    "max_ms": round(samples_ms[-1], 3),
-                },
-                indent=2,
-            )
+    with contextlib.ExitStack() as stack:
+        if args.runtime_dir is None:
+            rdir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gimp-mcp-bench-")))
+        else:
+            rdir = get_runtime_dir(args.runtime_dir)
+        server = BridgeServer(
+            BridgeRouter(_NoopBackend(), mode="bench"),  # type: ignore[arg-type]
+            runtime_dir=rdir,
+            transport=args.transport,
+            write_discovery=True,
         )
-    finally:
-        client.close()
-        server.stop()
-        thread.join(timeout=2.0)
+        state = server.start()
+        thread = threading.Thread(target=server.serve_main_thread, daemon=True)
+        thread.start()
+        client = BridgeClient(runtime_dir=rdir, mode="live")
+        try:
+            # Warm-up persistent socket connection
+            client.call("ping")
+            iterations = max(1, int(args.iterations))
+            samples_ms: list[float] = []
+            for _ in range(iterations):
+                t0 = time.perf_counter()
+                client.call("ping")
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            samples_ms.sort()
+            avg = sum(samples_ms) / len(samples_ms)
+            p95 = samples_ms[min(len(samples_ms) - 1, int(round(0.95 * (len(samples_ms) - 1))))]
+            print(
+                json.dumps(
+                    {
+                        "transport": state["transport"],
+                        "iterations": iterations,
+                        "min_ms": round(samples_ms[0], 3),
+                        "avg_ms": round(avg, 3),
+                        "p95_ms": round(p95, 3),
+                        "max_ms": round(samples_ms[-1], 3),
+                    },
+                    indent=2,
+                )
+            )
+        finally:
+            client.close()
+            server.stop()
+            thread.join(timeout=2.0)
     return 0
 
 

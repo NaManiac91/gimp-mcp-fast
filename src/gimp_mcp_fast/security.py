@@ -6,23 +6,48 @@ Stdlib-only so the module can also be bundled inside GIMP's plugin directory.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from .protocol import BridgeError, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_PERMISSION_DENIED
+from .protocol import (
+    BridgeError,
+    ERR_INVALID_ARG,
+    ERR_NOT_FOUND,
+    ERR_PERMISSION_DENIED,
+    reject_non_finite_constant,
+)
 
 RUNTIME_DIR_ENV = "GIMP_MCP_RUNTIME_DIR"
 ALLOWED_ROOTS_ENV = "GIMP_MCP_ALLOWED_ROOTS"
 OUTPUT_DIR_ENV = "GIMP_MCP_OUTPUT_DIR"
 STATE_FILENAME = "bridge.json"
 SOCKET_FILENAME = "bridge.sock"
+LOCK_FILENAME = "bridge.lock"
+MAX_STATE_FILE_BYTES = 64 * 1024  # 64 KiB cap for discovery JSON
 # AF_UNIX paths are capped at ~104-108 bytes across macOS/Linux.
 MAX_UNIX_SOCKET_PATH = 100
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` refers strictly to a loopback address."""
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 def get_runtime_dir(explicit: str | Path | None = None) -> Path:
@@ -45,17 +70,176 @@ def get_runtime_dir(explicit: str | Path | None = None) -> Path:
     return Path("/tmp") / f"gimp-mcp-fast-{uid}"
 
 
+def _restrict_windows_acl(path: Path) -> None:
+    """Best-effort restrict a Windows directory ACL to the current user and SYSTEM."""
+    try:
+        whoami = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if whoami.returncode != 0 or not whoami.stdout.strip():
+            return
+        parts = whoami.stdout.strip().split(",")
+        if len(parts) < 2:
+            return
+        sid = parts[-1].strip().strip('"')
+        if not sid.startswith("S-1-"):
+            return
+        subprocess.run(
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                f"*{sid}:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def ensure_private_dir(path: Path) -> Path:
-    """Create ``path`` if needed, verify ownership/non-symlink, and enforce 0700."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Create ``path`` if needed, verify ownership/non-symlink via fd, and enforce 0700."""
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError as exc:
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory") from exc
     if os.name == "posix":
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise BridgeError(
+                    ERR_PERMISSION_DENIED,
+                    f"Runtime directory '{path}' is not owned by the current user",
+                )
+            if (st.st_mode & 0o777) != 0o700 and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    elif os.name == "nt":
+        if not path.is_dir() or path.is_symlink():
             raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime directory '{path}' is not owned by the current user")
-        os.chmod(path, 0o700)
+        _restrict_windows_acl(path)
     return path
+
+
+def validate_existing_private_dir(path: Path) -> bool:
+    """Read-only check: return False if absent, True if safe, raise if unsafe."""
+    if not os.path.lexists(path):
+        return False
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise BridgeError(
+                    ERR_PERMISSION_DENIED,
+                    f"Runtime directory '{path}' is not owned by the current user",
+                )
+            if (st.st_mode & 0o077) != 0:
+                raise BridgeError(
+                    ERR_PERMISSION_DENIED,
+                    f"Runtime directory '{path}' permissions must be owner-only (0700)",
+                )
+        finally:
+            os.close(fd)
+        return True
+    if path.is_symlink() or not path.is_dir():
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Runtime path '{path}' must be a real directory")
+    return True
+
+
+def acquire_server_lock(runtime_dir: Path) -> int:
+    """Acquire an exclusive non-blocking lockfile in ``runtime_dir``."""
+    ensure_private_dir(runtime_dir)
+    lock_path = runtime_dir / LOCK_FILENAME
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Cannot open bridge lock file '{lock_path}': {exc}") from exc
+    try:
+        if os.name == "posix":
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Bridge lock path '{lock_path}' must be a regular file")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Bridge lock file '{lock_path}' is not owned by current user")
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise BridgeError(
+                    ERR_PERMISSION_DENIED,
+                    f"Another bridge server is already running in '{runtime_dir}'",
+                ) from exc
+        elif os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BridgeError(
+                    ERR_PERMISSION_DENIED,
+                    f"Another bridge server is already running in '{runtime_dir}'",
+                ) from exc
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def release_server_lock(fd: int | None) -> None:
+    """Release and close a lockfile descriptor returned by ``acquire_server_lock``."""
+    if fd is None or fd < 0:
+        return
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def supports_unix_socket(path: Path | None = None) -> bool:
@@ -78,9 +262,14 @@ def verify_token(provided: str | None, expected: str | None) -> bool:
     """Constant-time token comparison. Returns True if no token is required."""
     if expected is None:
         return True
-    if not isinstance(provided, str) or not provided:
+    if not isinstance(expected, str) or not isinstance(provided, str) or not provided:
         return False
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+    try:
+        provided_bytes = provided.encode("utf-8")
+        expected_bytes = expected.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
 
 
 def write_state_file(state_path: Path, data: dict[str, Any]) -> None:
@@ -110,14 +299,71 @@ def write_state_file(state_path: Path, data: dict[str, Any]) -> None:
 
 
 def read_state_file(state_path: Path) -> dict[str, Any] | None:
-    """Read bridge state JSON if present and valid."""
-    if not state_path.is_file():
-        return None
+    """Read bridge state JSON safely if present, owned by us, non-symlink, and bounded."""
+    if os.name == "posix":
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(state_path.parent, dir_flags)
+        except OSError:
+            return None
+        try:
+            dir_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                return None
+            if hasattr(os, "getuid") and dir_st.st_uid != os.getuid():
+                return None
+            if (dir_st.st_mode & 0o077) != 0:
+                return None
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(state_path.name, file_flags, dir_fd=dir_fd)
+            except OSError:
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                    return None
+                if (st.st_mode & 0o077) != 0:
+                    return None
+                if st.st_size > MAX_STATE_FILE_BYTES:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                while total <= MAX_STATE_FILE_BYTES:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_STATE_FILE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                raw = b"".join(chunks).decode("utf-8")
+            finally:
+                os.close(fd)
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            os.close(dir_fd)
+    else:
+        if state_path.is_symlink() or not state_path.is_file():
+            return None
+        try:
+            if state_path.stat().st_size > MAX_STATE_FILE_BYTES:
+                return None
+            with state_path.open("rb") as fh:
+                raw_bytes = fh.read(MAX_STATE_FILE_BYTES + 1)
+            if len(raw_bytes) > MAX_STATE_FILE_BYTES:
+                return None
+            raw = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
     try:
-        raw = state_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=reject_non_finite_constant)
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
 
 
@@ -148,9 +394,13 @@ def resolve_output_path(
 ) -> Path:
     """Resolve an export path, anchoring relative/omitted names to ``GIMP_MCP_OUTPUT_DIR``."""
     out_dir = get_output_dir() if output_dir is None else output_dir
-    if raw_path is None or not str(raw_path).strip():
+    if raw_path is not None and not isinstance(raw_path, str):
+        raise BridgeError(ERR_INVALID_ARG, "File path must be a string")
+    if raw_path is None or not raw_path.strip():
         if out_dir is None or not default_name:
             raise BridgeError(ERR_INVALID_ARG, "Provide 'path' or configure GIMP_MCP_OUTPUT_DIR")
+        if not isinstance(default_name, str) or "\x00" in default_name:
+            raise BridgeError(ERR_INVALID_ARG, "Default output name must be a string without NUL bytes")
         candidate = out_dir / default_name
         resolved = candidate.resolve(strict=False)
         try:

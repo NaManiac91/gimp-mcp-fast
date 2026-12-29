@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import itertools
+import math
+import os
 import socket
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,8 +15,11 @@ from typing import Any
 from .headless import HeadlessWorker
 from .protocol import (
     BridgeError,
+    ERR_AUTH,
     ERR_GIMP,
+    ERR_INVALID_ARG,
     ERR_NOT_CONNECTED,
+    ERR_PERMISSION_DENIED,
     ERR_PROTOCOL,
     ERR_TIMEOUT,
     ProtocolError,
@@ -21,7 +27,14 @@ from .protocol import (
     read_frame,
     write_frame,
 )
-from .security import STATE_FILENAME, get_runtime_dir, read_state_file
+from .security import (
+    STATE_FILENAME,
+    ensure_private_dir,
+    get_runtime_dir,
+    is_loopback_host,
+    read_state_file,
+    validate_existing_private_dir,
+)
 
 DEFAULT_REQUEST_TIMEOUT = 120.0
 
@@ -37,13 +50,7 @@ _IDEMPOTENT_COMMANDS = frozenset(
 )
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+_is_loopback_host = is_loopback_host
 
 
 class BridgeClient:
@@ -59,15 +66,21 @@ class BridgeClient:
         headless_idle_timeout: float = 900.0,
         profile_dir: Path | None = None,
     ) -> None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise BridgeError(ERR_INVALID_ARG, "timeout must be a positive finite number")
+        timeout_val = float(timeout)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise BridgeError(ERR_INVALID_ARG, "timeout must be a positive finite number")
         self.live_runtime_dir = get_runtime_dir(runtime_dir)
         self.live_state_path = self.live_runtime_dir / STATE_FILENAME
         self.headless_runtime_dir = self.live_runtime_dir / "headless"
         self.mode_pref = mode
-        self.timeout = timeout
+        self.timeout = timeout_val
         self._worker = HeadlessWorker(
             self.headless_runtime_dir,
             transport=headless_transport,
             idle_timeout=headless_idle_timeout,
+            command_timeout=timeout_val,
             profile_dir=profile_dir,
         )
         self._sock: socket.socket | None = None
@@ -75,27 +88,81 @@ class BridgeClient:
         self._lock = threading.Lock()
         self._id_counter = itertools.count(1)
 
+    def _validate_unix_socket_path(self, sock_path: str) -> None:
+        if not sock_path or "\x00" in sock_path:
+            raise BridgeError(ERR_PROTOCOL, "Invalid unix socket path in bridge state")
+        sock_p = Path(sock_path)
+        allowed_dirs = (
+            self.live_runtime_dir.resolve(strict=False),
+            self.headless_runtime_dir.resolve(strict=False),
+        )
+        parent_resolved = sock_p.parent.resolve(strict=False)
+        if parent_resolved not in allowed_dirs:
+            raise BridgeError(
+                ERR_PERMISSION_DENIED,
+                f"Refusing unix socket outside runtime directory: '{sock_path}'",
+            )
+        validate_existing_private_dir(sock_p.parent)
+        try:
+            st = os.lstat(sock_p)
+        except OSError as exc:
+            raise BridgeError(ERR_NOT_CONNECTED, f"Unix socket not accessible: '{sock_path}'") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Bridge path '{sock_path}' must be a real unix socket")
+        if os.name == "posix":
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Unix socket '{sock_path}' is not owned by the current user")
+            if (st.st_mode & 0o077) != 0:
+                raise BridgeError(ERR_PERMISSION_DENIED, f"Unix socket '{sock_path}' permissions must be owner-only")
+
     def _open_socket(self, state: dict[str, Any]) -> socket.socket:
         transport = state.get("transport")
         if transport == "unix":
             sock_path = state.get("path")
             if not isinstance(sock_path, str):
                 raise BridgeError(ERR_PROTOCOL, "Invalid unix socket path in bridge state")
+            self._validate_unix_socket_path(sock_path)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            sock.connect(sock_path)
-            return sock
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(sock_path)
+                return sock
+            except Exception:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
         if transport == "tcp":
-            host = str(state.get("host", "127.0.0.1"))
-            if not _is_loopback_host(host):
+            host = state.get("host", "127.0.0.1")
+            if not isinstance(host, str) or not _is_loopback_host(host):
                 raise BridgeError(ERR_PROTOCOL, f"Refusing non-loopback bridge host: {host!r}")
-            port = int(state["port"])
-            if not (1 <= port <= 65535):
-                raise BridgeError(ERR_PROTOCOL, f"Invalid bridge port: {port}")
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            sock.connect((host, port))
-            return sock
+            token = state.get("token")
+            if not isinstance(token, str) or not token:
+                raise BridgeError(ERR_AUTH, "TCP bridge state requires a non-empty authentication token")
+            raw_port = state.get("port")
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+                raise BridgeError(ERR_PROTOCOL, f"Invalid bridge port: {raw_port!r}")
+            if not (1 <= raw_port <= 65535):
+                raise BridgeError(ERR_PROTOCOL, f"Invalid bridge port: {raw_port}")
+            host_clean = host.strip().strip("[]")
+            family = socket.AF_INET
+            try:
+                if ipaddress.ip_address(host_clean).version == 6:
+                    family = socket.AF_INET6
+            except ValueError:
+                pass
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect((host_clean, raw_port))
+                return sock
+            except Exception:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
         raise BridgeError(ERR_PROTOCOL, f"Unsupported bridge transport: {transport!r}")
 
     def _disconnect_locked(self) -> None:
@@ -120,6 +187,7 @@ class BridgeClient:
             return self._sock, self._state
 
         if self.mode_pref in ("auto", "live"):
+            validate_existing_private_dir(self.live_runtime_dir)
             live_state = read_state_file(self.live_state_path)
             if live_state is not None and self._try_connect_state_locked(live_state):
                 return self._sock, self._state  # type: ignore[return-value]
@@ -130,6 +198,10 @@ class BridgeClient:
                 )
 
         if self.mode_pref in ("auto", "headless"):
+            if os.path.lexists(self.live_runtime_dir):
+                validate_existing_private_dir(self.live_runtime_dir)
+            else:
+                ensure_private_dir(self.live_runtime_dir)
             state = self._worker.start()
             if self._try_connect_state_locked(state):
                 return self._sock, self._state  # type: ignore[return-value]
@@ -187,6 +259,12 @@ class BridgeClient:
                         continue
                     raise BridgeError(ERR_NOT_CONNECTED, f"Lost connection waiting for '{cmd}': {exc}") from exc
 
+                if resp.get("id") != req_id:
+                    self._disconnect_locked()
+                    self._state = None
+                    raise ProtocolError(
+                        f"Bridge response id mismatch: expected {req_id!r}, got {resp.get('id')!r}"
+                    )
                 return self._raise_from_response(resp)
             raise BridgeError(ERR_NOT_CONNECTED, f"Failed to execute '{cmd}': {last_error}")
 
@@ -199,6 +277,10 @@ class BridgeClient:
             req = make_request(req_id, cmd, params or {}, token=state.get("token"))
             write_frame(sock, req)
             resp = read_frame(sock, timeout=self.timeout)
+            if resp.get("id") != req_id:
+                raise ProtocolError(
+                    f"Bridge response id mismatch: expected {req_id!r}, got {resp.get('id')!r}"
+                )
             return self._raise_from_response(resp)
         finally:
             try:

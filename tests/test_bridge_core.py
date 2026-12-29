@@ -250,3 +250,73 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertIsNone(cache.get("b"))
         self.assertIsNotNone(cache.get("a"))
         self.assertIsNotNone(cache.get("c"))
+
+    def test_batch_begin_undo_group_false_and_cross_image_guard(self) -> None:
+        backend = FakeBackend()
+        backend.begin_undo_group = lambda _img_id: False  # type: ignore[method-assign]
+        router = BridgeRouter(backend)
+        img_id = router.dispatch("image_create", {"width": 100, "height": 100})["image_id"]
+
+        res = router.dispatch(
+            "gimp_batch",
+            {
+                "image_id": img_id,
+                "atomic": True,
+                "steps": [{"tool": "ping"}, {"tool": "layer_create", "params": {"name": "L"}}],
+            },
+        )
+        self.assertFalse(res["atomic"])
+        self.assertFalse(res["checkpointed"])
+        self.assertTrue(res["results"][0]["pong"])
+
+        # Re-enable undo group and verify cross-image mutations and image_create are rejected.
+        backend.begin_undo_group = lambda _img_id: True  # type: ignore[method-assign]
+        img2 = router.dispatch("image_create", {"width": 50, "height": 50})["image_id"]
+        with self.assertRaises(BridgeError) as ctx:
+            router.dispatch(
+                "gimp_batch",
+                {
+                    "image_id": img_id,
+                    "atomic": True,
+                    "steps": [{"tool": "layer_create", "params": {"image_id": img2, "name": "Bad"}}],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "PERMISSION_DENIED")
+
+        with self.assertRaises(BridgeError) as ctx2:
+            router.dispatch(
+                "gimp_batch",
+                {"image_id": img_id, "atomic": True, "steps": [{"tool": "image_create", "params": {}}]},
+            )
+        self.assertEqual(ctx2.exception.code, "PERMISSION_DENIED")
+
+    def test_falsy_non_dict_params_and_ref_depth_and_cache_normalization(self) -> None:
+        backend = FakeBackend()
+        router = BridgeRouter(backend)
+        for bad_params in ([], 0, False, ""):
+            with self.assertRaises(BridgeError) as ctx:
+                router.dispatch("ping", bad_params)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, ERR_INVALID_ARG)
+            with self.assertRaises(BridgeError) as ctx2:
+                router.dispatch("gimp_batch", {"steps": [{"tool": "ping", "params": bad_params}]})
+            self.assertEqual(ctx2.exception.code, ERR_INVALID_ARG)
+
+        # Nested ref depth limit
+        deep: Any = "leaf"
+        for _ in range(40):
+            deep = [deep]
+        with self.assertRaises(BridgeError):
+            substitute_refs(deep, [])
+
+        # Snapshot cache normalizes jpg/jpeg and clamps max_dim/quality
+        img_id = router.dispatch("image_create", {"width": 100, "height": 100})["image_id"]
+        s1 = router.dispatch("gimp_snapshot", {"image_id": img_id, "format": " jpg ", "max_dim": 10, "quality": 999})
+        s2 = router.dispatch("gimp_snapshot", {"image_id": img_id, "format": "jpeg", "max_dim": 64, "quality": 100})
+        self.assertFalse(s1["cache_hit"])
+        self.assertTrue(s2["cache_hit"])
+
+        # Case-insensitive read-only subaction preserves snapshot cache
+        router.dispatch("selection", {"image_id": img_id, "action": "BOUNDS"})
+        router.dispatch("filter_manage", {"image_id": img_id, "action": "LIST"})
+        s3 = router.dispatch("gimp_snapshot", {"image_id": img_id, "format": "jpeg", "max_dim": 64, "quality": 100})
+        self.assertTrue(s3["cache_hit"])

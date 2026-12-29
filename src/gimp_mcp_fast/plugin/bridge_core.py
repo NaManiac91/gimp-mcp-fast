@@ -8,6 +8,7 @@ can be thoroughly unit-tested without starting GIMP.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -20,10 +21,13 @@ from ..protocol import (
     ERR_GIMP,
     ERR_INVALID_ARG,
     ERR_NOT_FOUND,
+    ERR_PERMISSION_DENIED,
 )
 from ..security import get_output_dir
 
 MAX_BATCH_STEPS = 64
+MAX_REF_DEPTH = 32
+MAX_REF_EXPANSIONS = 10000
 MAX_SNAPSHOT_CACHE_ENTRIES = 16
 MAX_SNAPSHOT_CACHE_BYTES = 8 * 1024 * 1024  # 8 MiB
 _REF_PATTERN = re.compile(r"^\$steps\[(\d+)\](?:\.([A-Za-z0-9_.\[\]]+))?$")
@@ -135,8 +139,32 @@ def _resolve_ref_path(target: Any, path: str | None) -> Any:
     return current
 
 
-def substitute_refs(value: Any, step_results: list[Any]) -> Any:
-    """Recursively substitute ``$steps[i].field`` references in batch step params."""
+def _count_nodes(obj: Any, budget: list[int]) -> None:
+    budget[0] += 1
+    if budget[0] > MAX_REF_EXPANSIONS:
+        raise BridgeError(ERR_INVALID_ARG, "Batch reference expansion exceeded safety limit")
+    if isinstance(obj, list):
+        for item in obj:
+            _count_nodes(item, budget)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            _count_nodes(val, budget)
+
+
+def substitute_refs(
+    value: Any,
+    step_results: list[Any],
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    """Recursively substitute ``$steps[i].field`` references with depth/expansion bounds."""
+    if _depth > MAX_REF_DEPTH:
+        raise BridgeError(ERR_INVALID_ARG, f"Batch reference nesting exceeds limit of {MAX_REF_DEPTH}")
+    budget = [0] if _budget is None else _budget
+    budget[0] += 1
+    if budget[0] > MAX_REF_EXPANSIONS:
+        raise BridgeError(ERR_INVALID_ARG, "Batch reference expansion exceeded safety limit")
     if isinstance(value, str):
         match = _REF_PATTERN.match(value.strip())
         if match:
@@ -146,24 +174,43 @@ def substitute_refs(value: Any, step_results: list[Any]) -> Any:
                     ERR_INVALID_ARG,
                     f"Batch reference '$steps[{idx}]' refers to an unexecuted step",
                 )
-            return _resolve_ref_path(step_results[idx], match.group(2))
+            resolved = _resolve_ref_path(step_results[idx], match.group(2))
+            if isinstance(resolved, (dict, list)):
+                _count_nodes(resolved, budget)
+                return copy.deepcopy(resolved)
+            return resolved
         return value
     if isinstance(value, list):
-        return [substitute_refs(item, step_results) for item in value]
+        return [
+            substitute_refs(item, step_results, _depth=_depth + 1, _budget=budget)
+            for item in value
+        ]
     if isinstance(value, dict):
-        return {k: substitute_refs(v, step_results) for k, v in value.items()}
+        return {
+            k: substitute_refs(v, step_results, _depth=_depth + 1, _budget=budget)
+            for k, v in value.items()
+        }
     return value
 
 
 def _snapshot_cache_key(image_id: int, revision: int, params: dict[str, Any]) -> str:
+    raw_fmt = str(params.get("format", "webp")).strip().lower()
+    if raw_fmt == "jpg":
+        raw_fmt = "jpeg"
+    raw_max_dim = params.get("max_dim", 1024)
+    if not _is_strict_int(raw_max_dim):
+        raise BridgeError(ERR_INVALID_ARG, "max_dim must be an integer")
+    raw_quality = params.get("quality", 82)
+    if not _is_strict_int(raw_quality):
+        raise BridgeError(ERR_INVALID_ARG, "quality must be an integer")
     payload = {
         "image_id": image_id,
         "revision": revision,
         "layer_id": params.get("layer_id"),
         "region": params.get("region"),
-        "max_dim": int(params.get("max_dim", 1024)),
-        "format": str(params.get("format", "webp")).lower(),
-        "quality": int(params.get("quality", 82)),
+        "max_dim": max(64, min(4096, raw_max_dim)),
+        "format": raw_fmt,
+        "quality": max(1, min(100, raw_quality)),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
@@ -244,7 +291,12 @@ class BridgeRouter:
 
     def dispatch(self, cmd: str, params: dict[str, Any] | None = None) -> Any:
         """Execute a single bridge command and return its JSON-serializable result."""
-        args = params if isinstance(params, dict) else {}
+        if params is None:
+            args: dict[str, Any] = {}
+        elif isinstance(params, dict):
+            args = params
+        else:
+            raise BridgeError(ERR_INVALID_ARG, "'params' must be an object")
         if not isinstance(cmd, str) or not cmd:
             raise BridgeError(ERR_INVALID_ARG, "Command name must be a non-empty string")
         self.commands_executed += 1
@@ -266,13 +318,7 @@ class BridgeRouter:
                 self.snapshot_cache.clear()
                 self.backend.flush_displays()
                 return result
-            if cmd == "selection" and args.get("action") == "bounds":
-                return result
-            if cmd == "filter_manage" and args.get("action") == "list":
-                return result
-            if cmd == "undo_redo" and args.get("action") == "checkpoint":
-                return result
-            if cmd == "pdb_call" and args.get("describe_only"):
+            if self._is_readonly_subaction(cmd, args):
                 return result
             target_id = self._extract_image_id(args, result)
             rev = self._bump_revision(target_id)
@@ -280,6 +326,18 @@ class BridgeRouter:
                 result.setdefault("revision", rev)
             self.backend.flush_displays()
         return result
+
+    @staticmethod
+    def _is_readonly_subaction(cmd: str, args: dict[str, Any]) -> bool:
+        if cmd == "selection":
+            return str(args.get("action", "bounds")).strip().lower() == "bounds"
+        if cmd == "filter_manage":
+            return str(args.get("action", "list")).strip().lower() == "list"
+        if cmd == "undo_redo":
+            return str(args.get("action", "undo")).strip().lower() == "checkpoint"
+        if cmd == "pdb_call":
+            return bool(args.get("describe_only"))
+        return False
 
     def _dispatch_single(self, cmd: str, args: dict[str, Any]) -> Any:
         if cmd == "image_list":
@@ -381,7 +439,10 @@ class BridgeRouter:
         if len(steps) > MAX_BATCH_STEPS:
             raise BridgeError(ERR_INVALID_ARG, f"Batch exceeds limit of {MAX_BATCH_STEPS} steps")
 
-        atomic = bool(args.get("atomic", True))
+        raw_atomic = args.get("atomic", True)
+        if not isinstance(raw_atomic, bool):
+            raise BridgeError(ERR_INVALID_ARG, "'atomic' must be a boolean")
+        atomic = raw_atomic
         batch_image_id = args.get("image_id")
         if batch_image_id is not None and not _is_strict_int(batch_image_id):
             raise BridgeError(ERR_INVALID_ARG, "batch image_id must be an integer")
@@ -389,7 +450,7 @@ class BridgeRouter:
         undo_started = False
         rollback_target = batch_image_id
         if atomic and rollback_target is not None:
-            undo_started = self.backend.begin_undo_group(rollback_target)
+            undo_started = bool(self.backend.begin_undo_group(rollback_target))
 
         results: list[Any] = []
         started = time.monotonic()
@@ -403,13 +464,30 @@ class BridgeRouter:
                 if step_cmd == "gimp_batch":
                     raise BridgeError(ERR_INVALID_ARG, "Nested gimp_batch is not allowed")
 
-                raw_params = step.get("params") or {}
+                if "params" not in step or step["params"] is None:
+                    raw_params: Any = {}
+                else:
+                    raw_params = step["params"]
                 if not isinstance(raw_params, dict):
                     raise BridgeError(ERR_INVALID_ARG, f"Batch step {idx} 'params' must be an object")
                 resolved_params = substitute_refs(raw_params, results)
                 if batch_image_id is not None and "image_id" not in resolved_params:
-                    if step_cmd not in ("image_create", "image_open", "image_list", "gimp_status", "pdb_search"):
+                    if step_cmd not in ("image_create", "image_open", "image_list", "gimp_status", "pdb_search", "ping"):
                         resolved_params["image_id"] = batch_image_id
+
+                if undo_started and rollback_target is not None:
+                    if step_cmd in ("image_create", "image_open", "image_close"):
+                        raise BridgeError(
+                            ERR_PERMISSION_DENIED,
+                            f"Atomic batch on image {rollback_target} does not permit '{step_cmd}'",
+                        )
+                    if step_cmd in _MUTATING_COMMANDS and not self._is_readonly_subaction(step_cmd, resolved_params):
+                        step_img_id = resolved_params.get("image_id")
+                        if step_img_id is not None and step_img_id != rollback_target:
+                            raise BridgeError(
+                                ERR_PERMISSION_DENIED,
+                                f"Atomic batch on image {rollback_target} does not permit mutating image {step_img_id}",
+                            )
 
                 step_result = self._execute_batch_step(step_cmd, resolved_params)
                 results.append(step_result)
@@ -447,12 +525,14 @@ class BridgeRouter:
         return {
             "steps_executed": len(results),
             "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
-            "atomic": atomic,
-            "checkpointed": undo_started or (atomic and rollback_target is not None),
+            "atomic": bool(undo_started),
+            "checkpointed": bool(undo_started),
             "results": results,
         }
 
     def _execute_batch_step(self, step_cmd: str, params: dict[str, Any]) -> Any:
+        if step_cmd == "ping":
+            return {"pong": True, "mode": self.mode, "gimp_version": self.backend.get_version()}
         if step_cmd == "gimp_snapshot":
             return self._execute_snapshot(params)
         if step_cmd == "gimp_status":
@@ -463,12 +543,7 @@ class BridgeRouter:
                 self._revisions.pop(result["image_id"], None)
                 self._global_revision += 1
                 self.snapshot_cache.clear()
-            elif not (
-                (step_cmd == "selection" and params.get("action") == "bounds")
-                or (step_cmd == "filter_manage" and params.get("action") == "list")
-                or (step_cmd == "undo_redo" and params.get("action") == "checkpoint")
-                or (step_cmd == "pdb_call" and params.get("describe_only"))
-            ):
+            elif not self._is_readonly_subaction(step_cmd, params):
                 target_id = self._extract_image_id(params, result)
                 self._bump_revision(target_id)
         return result

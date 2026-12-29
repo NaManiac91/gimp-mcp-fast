@@ -147,3 +147,82 @@ class DiscoveryCliTests(unittest.TestCase):
         self.assertEqual(cli_raw["command"], "gimp-mcp-fast")
         self.assertEqual(cli_raw["args"], ["serve", "--mode", "live"])
         self.assertEqual(cli_raw["env"]["GIMP_MCP_OUTPUT_DIR"], str((self.root / "out").resolve()))
+
+    def test_bench_does_not_overwrite_default_runtime_dir(self) -> None:
+        from unittest import mock
+        from gimp_mcp_fast.cli import main
+
+        fake_rt = self.root / "live_rt"
+        fake_rt.mkdir(mode=0o700)
+        live_state = fake_rt / "bridge.json"
+        live_state.write_text('{"transport":"unix","path":"/tmp/sentinel.sock"}', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIMP_MCP_RUNTIME_DIR": str(fake_rt)}, clear=False):
+            rc = main(["bench", "--transport", "tcp", "--iterations", "5"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(live_state.is_file())
+        self.assertIn("sentinel.sock", live_state.read_text(encoding="utf-8"))
+
+    def test_flatpak_ini_section_and_symlink_install_guards_and_timeout(self) -> None:
+        from gimp_mcp_fast.cli import main
+        from gimp_mcp_fast.protocol import BridgeError
+
+        fake_home = self.root / "home2"
+        host_prof = fake_home / ".config" / "GIMP" / "3.2"
+        host_prof.mkdir(parents=True)
+        fp_prof = fake_home / ".var" / "app" / "org.gimp.GIMP" / "config" / "GIMP" / "3.2"
+        fp_prof.mkdir(parents=True)
+
+        def fake_which(name: str) -> str | None:
+            return "/usr/bin/flatpak" if name == "flatpak" else None
+
+        def _make_runner(perms: str):
+            def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:3] == ["flatpak", "info", "org.gimp.GIMP"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Name: GIMP\nVersion: 3.2.8\n", stderr="")
+                if cmd[:4] == ["flatpak", "info", "--show-permissions", "org.gimp.GIMP"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=perms, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return fake_run
+
+        old_xdg = os.environ.pop("XDG_CONFIG_HOME", None)
+        try:
+            wrong_section = detect_gimp_installations(
+                which=fake_which,
+                runner=_make_runner("[Environment]\nfilesystems=xdg-config/GIMP:create;\n"),
+                platform="linux",
+                home=fake_home,
+            )
+            self.assertEqual(wrong_section[0].profile_dir(), fp_prof)
+
+            specific_neg = detect_gimp_installations(
+                which=fake_which,
+                runner=_make_runner("[Context]\nfilesystems=xdg-config;!xdg-config/GIMP;\n"),
+                platform="linux",
+                home=fake_home,
+            )
+            self.assertEqual(specific_neg[0].profile_dir(), fp_prof)
+        finally:
+            if old_xdg is not None:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+        # Non-3.x env override is ignored.
+        old_gimp_run = lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, stdout="GNU Image Manipulation Program version 2.10.38\n", stderr="")
+        self.assertEqual(
+            detect_gimp_installations(runner=old_gimp_run, env_override="/usr/bin/gimp-2.10", platform="linux", home=fake_home),
+            [],
+        )
+
+        # Symlink target refused by install/uninstall.
+        if os.name == "posix":
+            real_target = self.root / "real_target"
+            real_target.mkdir()
+            link_target = self.root / "link_target"
+            link_target.symlink_to(real_target)
+            with self.assertRaises(BridgeError):
+                install_plugin_to(link_target)
+            with self.assertRaises(BridgeError):
+                uninstall_plugin_from(link_target)
+
+        # Invalid --timeout values rejected.
+        for bad_timeout in ("0", "-5", "nan", "inf"):
+            self.assertEqual(main(["serve", "--timeout", bad_timeout]), 1)
