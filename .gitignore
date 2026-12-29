@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.test_runtime/
+.test_gimp_profile/
+*.sock
+*.token
+*.log
+.DS_Store

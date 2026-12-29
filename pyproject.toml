@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gimp-mcp-fast"
+version = "0.1.0"
+description = "Zero-dependency, dual-mode (live GUI + warm headless) high-performance MCP server for GIMP 3.x"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "gimp-mcp-fast contributors" },
+]
+keywords = ["gimp", "mcp", "model-context-protocol", "image-editing", "gegl", "ai", "flatpak"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics :: Editors :: Raster-Based",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+gimp-mcp-fast = "gimp_mcp_fast.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/NaManiac91/gimp-mcp-fast"
+Repository = "https://github.com/NaManiac91/gimp-mcp-fast"
+Issues = "https://github.com/NaManiac91/gimp-mcp-fast/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
