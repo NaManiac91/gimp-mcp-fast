@@ -101,6 +101,20 @@ class DiscoveryCliTests(unittest.TestCase):
         new = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.root / "f")
         self.assertEqual(pick_primary_installation([old, new]), new)
 
+    def test_detect_flatpak_ignores_gimp_2x(self) -> None:
+        fake_home = self.root / "home2"
+
+        def fake_which(name: str) -> str | None:
+            return "/usr/bin/flatpak" if name == "flatpak" else None
+
+        def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["flatpak", "info", "org.gimp.GIMP"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Name: GIMP\nVersion: 2.10.38\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        found = detect_gimp_installations(which=fake_which, runner=fake_run, platform="linux", home=fake_home)
+        self.assertEqual(found, [])
+
     def test_install_and_uninstall_self_contained_plugin(self) -> None:
         target = self.root / "plug-ins" / "gimp-mcp-fast"
         launcher = install_plugin_to(target)

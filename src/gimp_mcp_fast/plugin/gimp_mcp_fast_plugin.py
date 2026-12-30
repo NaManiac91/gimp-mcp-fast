@@ -281,6 +281,7 @@ class BridgeServer:
                 break
             if not self._client_slots.acquire(blocking=False):
                 try:
+                    conn.settimeout(1.0)
                     write_frame(
                         conn,
                         make_response(None, error=BridgeError(ERR_TIMEOUT, "Too many concurrent bridge clients")),
@@ -324,11 +325,15 @@ class BridgeServer:
             conn.shutdown(socket.SHUT_WR)
         except OSError:
             return
+        deadline = time.monotonic() + 0.25
         try:
-            conn.settimeout(0.25)
             drained = 0
-            # Cap drained bytes strictly so an abusive peer cannot stall a client slot.
-            while drained < 65536:
+            # Bound draining by both wall-clock deadline and bytes so slow-drip peers cannot stall a slot.
+            while drained < 262144:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                conn.settimeout(remaining)
                 chunk = conn.recv(8192)
                 if not chunk:
                     break
@@ -356,10 +361,14 @@ class BridgeServer:
 
                 req_id = req.get("id")
                 if not (req_id is None or isinstance(req_id, str) or (isinstance(req_id, int) and not isinstance(req_id, bool))):
+                    if not authenticated:
+                        auth_failures += 1
                     self._safe_write(
                         conn,
                         make_response(None, error=BridgeError(ERR_PROTOCOL, "Request 'id' must be string, integer, or null")),
                     )
+                    if not authenticated and auth_failures >= MAX_AUTH_FAILURES:
+                        break
                     continue
                 if not verify_token(req.get("token"), self.token):
                     authenticated = False
@@ -374,12 +383,13 @@ class BridgeServer:
                 authenticated = True
                 auth_failures = 0
 
-                if req.get("v") != PROTOCOL_VERSION:
+                version = req.get("v")
+                if type(version) is not int or version != PROTOCOL_VERSION:
                     self._safe_write(
                         conn,
                         make_response(
                             req_id,
-                            error=BridgeError(ERR_PROTOCOL, f"Unsupported protocol version: {req.get('v')!r}"),
+                            error=BridgeError(ERR_PROTOCOL, f"Unsupported protocol version: {version!r}"),
                         ),
                     )
                     continue
