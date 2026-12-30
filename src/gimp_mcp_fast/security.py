@@ -71,24 +71,27 @@ def get_runtime_dir(explicit: str | Path | None = None) -> Path:
 
 
 def _restrict_windows_acl(path: Path) -> None:
-    """Best-effort restrict a Windows directory ACL to the current user and SYSTEM."""
+    """Restrict a Windows directory ACL to the current user and SYSTEM, failing closed on errors."""
     try:
         whoami = subprocess.run(
             ["whoami", "/user", "/fo", "csv", "/nh"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
         if whoami.returncode != 0 or not whoami.stdout.strip():
-            return
-        parts = whoami.stdout.strip().split(",")
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Failed to determine current Windows SID for ACL hardening on '{path}'")
+        first_line = whoami.stdout.strip().splitlines()[0]
+        parts = first_line.split(",")
         if len(parts) < 2:
-            return
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Unexpected whoami output while hardening ACL on '{path}'")
         sid = parts[-1].strip().strip('"')
         if not sid.startswith("S-1-"):
-            return
-        subprocess.run(
+            raise BridgeError(ERR_PERMISSION_DENIED, f"Invalid Windows SID while hardening ACL on '{path}'")
+        icacls = subprocess.run(
             [
                 "icacls",
                 str(path),
@@ -100,11 +103,17 @@ def _restrict_windows_acl(path: Path) -> None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if icacls.returncode != 0:
+            raise BridgeError(ERR_PERMISSION_DENIED, f"icacls failed (exit {icacls.returncode}) while hardening ACL on '{path}'")
+    except BridgeError:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise BridgeError(ERR_PERMISSION_DENIED, f"Failed to restrict Windows ACL on '{path}': {exc}") from exc
 
 
 def ensure_private_dir(path: Path) -> Path:

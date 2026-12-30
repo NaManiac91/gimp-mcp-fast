@@ -282,7 +282,7 @@ def _make_backend(runtime_dir: Path | None, images: list[_FakeImage], procs: dic
         RunMode=types.SimpleNamespace(NONINTERACTIVE=1),
         PDBStatusType=types.SimpleNamespace(SUCCESS=0),
         MergeType=types.SimpleNamespace(CLIP_TO_IMAGE=0),
-        ChannelOps=types.SimpleNamespace(REPLACE=0),
+        ChannelOps=types.SimpleNamespace(REPLACE=0, ADD=1, SUBTRACT=2, INTERSECT=3),
         FillType=types.SimpleNamespace(FOREGROUND=0),
         ImageBaseType=types.SimpleNamespace(RGB=0, GRAY=1, INDEXED=2),
         ImageType=types.SimpleNamespace(RGBA_IMAGE=0, RGB_IMAGE=1, GRAYA_IMAGE=2, GRAY_IMAGE=3, INDEXEDA_IMAGE=4, INDEXED_IMAGE=5),
@@ -516,3 +516,57 @@ class GimpBackendSecurityTests(unittest.TestCase):
         self.assertTrue(img.selection_saved)
         self.assertTrue(img.selection_restored)
         self.assertTrue(img.channel_removed)
+
+    def test_undo_redo_checkpoint_accounting_and_oversized_budget(self) -> None:
+        img = _FakeImage(1, [_FakeLayer(10)])
+        backend = _make_backend(self.rdir, [img])
+
+        # Seed undo stack with one checkpoint (10 bytes accounted).
+        orig_ckpt = self.rdir / "gimp-ckpt-orig.xcf"
+        orig_ckpt.write_bytes(b"0123456789")
+        backend._undo_stacks[1] = [(orig_ckpt, 64, 64, 10)]
+        backend._total_checkpoint_bytes = 10
+
+        # Failing _restore_checkpoint must NOT subtract the un-accounted redo checkpoint size.
+        new_ckpt = self.rdir / "gimp-ckpt-redo.xcf"
+        new_ckpt.write_bytes(b"abcde")
+        with mock.patch.object(backend, "_save_checkpoint", return_value=(new_ckpt, 64, 64, 5)), \
+             mock.patch.object(backend, "_restore_checkpoint", side_effect=BridgeError(ERR_GIMP, "boom")):
+            with self.assertRaises(BridgeError):
+                backend.undo_redo({"image_id": 1, "action": "undo", "steps": 1})
+        self.assertEqual(backend._total_checkpoint_bytes, 10)
+        self.assertFalse(new_ckpt.exists())
+        self.assertTrue(orig_ckpt.exists())
+
+        # Oversized redo checkpoint must fail BEFORE restore/pop and unlink the temp file.
+        huge_ckpt = self.rdir / "gimp-ckpt-huge.xcf"
+        huge_ckpt.write_bytes(b"huge")
+        with mock.patch.object(backend, "_save_checkpoint", return_value=(huge_ckpt, 64, 64, MAX_TOTAL_CHECKPOINT_BYTES + 1)), \
+             mock.patch.object(backend, "_restore_checkpoint", side_effect=AssertionError("must not restore")):
+            with self.assertRaises(BridgeError):
+                backend.undo_redo({"image_id": 1, "action": "undo", "steps": 1})
+        self.assertEqual(len(backend._undo_stacks[1]), 1)
+        self.assertEqual(backend._total_checkpoint_bytes, 10)
+        self.assertFalse(huge_ckpt.exists())
+
+    def test_pdb_delete_blocked_and_filter_strict_int_and_selection_color(self) -> None:
+        img = _FakeImage(1, [_FakeLayer(10)])
+        backend = _make_backend(self.rdir, [img])
+        with self.assertRaises(BridgeError) as d_ctx:
+            backend.call_pdb({"procedure": "gimp-image-delete", "args": {"image": 1}})
+        self.assertEqual(d_ctx.exception.code, ERR_PERMISSION_DENIED)
+
+        with self.assertRaises(BridgeError) as f_ctx:
+            backend.manage_filter({"image_id": 1, "layer_id": 10, "action": "toggle", "index": True})
+        self.assertEqual(f_ctx.exception.code, ERR_INVALID_ARG)
+
+        with self.assertRaises(BridgeError) as s_ctx:
+            backend.selection({"image_id": 1, "layer_id": 10, "action": "by_color"})
+        self.assertEqual(s_ctx.exception.code, ERR_INVALID_ARG)
+
+        # Non-path param named "pattern" or "direction" must not trigger path validation.
+        proc = _FakeProcedure("gimp-context-set-pattern", [_FakeParamSpec("pattern", "gchararray")])
+        backend_p = _make_backend(self.rdir, [img], {"gimp-context-set-pattern": proc})
+        with mock.patch.dict(os.environ, {"GIMP_MCP_ALLOWED_ROOTS": str(self.rdir)}):
+            res = backend_p.call_pdb({"procedure": "gimp-context-set-pattern", "args": {"pattern": "Pine"}})
+        self.assertEqual(res["status"], "SUCCESS")

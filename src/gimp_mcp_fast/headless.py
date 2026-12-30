@@ -11,6 +11,7 @@ import atexit
 import collections
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -215,6 +216,8 @@ class HeadlessWorker:
         self._drain_threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._atexit_registered = False
+        self._owned_state_token: str | None = None
+        self._owned_state_pid: int | None = None
 
     def is_running(self) -> bool:
         with self._lock:
@@ -239,24 +242,67 @@ class HeadlessWorker:
             except OSError:
                 pass
 
-    def _terminate_proc(self, proc: subprocess.Popen[bytes] | None, timeout: float = 5.0) -> None:
+    @staticmethod
+    def _remove_owned_state(
+        state_path: Path,
+        owned_token: str | None,
+        owned_pid: int | None,
+    ) -> None:
+        """Delete bridge.json only when its contents still prove ownership by this specific worker."""
+        if owned_token is None and owned_pid is None:
+            return
+        state = read_state_file(state_path)
+        if state is None:
+            return
+        state_token = state.get("token")
+        if owned_token is not None:
+            if state_token != owned_token:
+                return
+        else:
+            if state_token is not None or state.get("pid") != owned_pid:
+                return
+        remove_file_quietly(state_path)
+
+    def _signal_proc(self, proc: subprocess.Popen[bytes], *, force: bool = False) -> None:
+        if os.name == "posix" and hasattr(os, "killpg"):
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except OSError:
+                pass
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+
+    def _terminate_proc(
+        self,
+        proc: subprocess.Popen[bytes] | None,
+        *,
+        state_path: Path | None = None,
+        owned_token: str | None = None,
+        owned_pid: int | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        target_state_path = self.state_path if state_path is None else state_path
         if proc is None:
-            remove_file_quietly(self.state_path)
+            self._remove_owned_state(target_state_path, owned_token, owned_pid)
             return
         try:
             if proc.poll() is None:
-                proc.terminate()
+                self._signal_proc(proc, force=False)
                 proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
-                proc.kill()
+                self._signal_proc(proc, force=True)
                 proc.wait(timeout=2.0)
             except (OSError, subprocess.SubprocessError):
                 pass
         except OSError:
             pass
         finally:
-            remove_file_quietly(self.state_path)
+            self._remove_owned_state(target_state_path, owned_token, owned_pid)
 
     def _join_drains(self, timeout: float = 0.5) -> None:
         with self._lock:
@@ -283,7 +329,8 @@ class HeadlessWorker:
 
             self.runtime_dir = ensure_private_dir(self.runtime_dir)
             self.state_path = self.runtime_dir / STATE_FILENAME
-            remove_file_quietly(self.state_path)
+            self._owned_state_token = None
+            self._owned_state_pid = None
             with self._log_lock:
                 self._logs.clear()
             cmd, env = build_headless_command(
@@ -294,12 +341,16 @@ class HeadlessWorker:
                 command_timeout=self.command_timeout,
                 profile_dir=self.profile_dir,
             )
+            pre_existing_state = read_state_file(self.state_path)
+            pre_existing_token = pre_existing_state.get("token") if pre_existing_state else None
+            pre_existing_pid = pre_existing_state.get("pid") if pre_existing_state else None
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
+                start_new_session=(os.name == "posix"),
             )
             self._proc = proc
             try:
@@ -329,18 +380,32 @@ class HeadlessWorker:
                         break
                     state = read_state_file(self.state_path)
                     if state is not None:
-                        # On Flatpak the subprocess PID is the host wrapper, not GIMP's sandbox PID.
-                        if inst.kind != "native" or state.get("pid") == proc.pid:
+                        is_stale = (
+                            pre_existing_state is not None
+                            and state.get("token") == pre_existing_token
+                            and state.get("pid") == pre_existing_pid
+                        )
+                        if not is_stale and (inst.kind != "native" or state.get("pid") == proc.pid):
+                            self._owned_state_token = state.get("token")
+                            self._owned_state_pid = state.get("pid")
                             return state
                     time.sleep(0.05)
                 else:
                     timed_out_proc = proc
+                    timed_out_state = (self.state_path, self._owned_state_token, self._owned_state_pid)
                     self._proc = None
+                    self._owned_state_token = None
+                    self._owned_state_pid = None
                     code = None
                     threads = []
             except Exception:
+                owned_tok = self._owned_state_token
+                owned_pid = self._owned_state_pid
+                state_p = self.state_path
                 self._proc = None
-                self._terminate_proc(proc)
+                self._owned_state_token = None
+                self._owned_state_pid = None
+                self._terminate_proc(proc, state_path=state_p, owned_token=owned_tok, owned_pid=owned_pid)
                 for t in list(self._drain_threads):
                     t.join(timeout=0.5)
                 self._drain_threads.clear()
@@ -348,7 +413,12 @@ class HeadlessWorker:
 
         if timed_out_proc is not None:
             # Release self._lock before terminating/waiting to prevent deadlock.
-            self._terminate_proc(timed_out_proc)
+            self._terminate_proc(
+                timed_out_proc,
+                state_path=timed_out_state[0],
+                owned_token=timed_out_state[1],
+                owned_pid=timed_out_state[2],
+            )
             self._join_drains(0.5)
             raise BridgeError(
                 ERR_TIMEOUT,
@@ -366,6 +436,9 @@ class HeadlessWorker:
         """Wait for an already-signaled headless worker to exit cleanly."""
         with self._lock:
             proc = self._proc
+            state_path = self.state_path
+            owned_token = self._owned_state_token
+            owned_pid = self._owned_state_pid
         if proc is None:
             return True
         try:
@@ -373,7 +446,9 @@ class HeadlessWorker:
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
-            remove_file_quietly(self.state_path)
+                    self._owned_state_token = None
+                    self._owned_state_pid = None
+            self._remove_owned_state(state_path, owned_token, owned_pid)
             return True
         except subprocess.TimeoutExpired:
             return False
@@ -382,6 +457,17 @@ class HeadlessWorker:
         """Terminate the managed headless GIMP subprocess cleanly."""
         with self._lock:
             proc = self._proc
+            state_path = self.state_path
+            owned_token = self._owned_state_token
+            owned_pid = self._owned_state_pid
             self._proc = None
-        self._terminate_proc(proc, timeout=timeout)
+            self._owned_state_token = None
+            self._owned_state_pid = None
+        self._terminate_proc(
+            proc,
+            state_path=state_path,
+            owned_token=owned_token,
+            owned_pid=owned_pid,
+            timeout=timeout,
+        )
         self._join_drains(0.5)

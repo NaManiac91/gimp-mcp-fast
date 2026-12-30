@@ -52,6 +52,7 @@ _BLOCKED_PDB_PREFIXES = (
     "gimp-proc-db-",
     "gimp-temp-",
     "gimp-message",
+    "gimp-image-delete",
 )
 _BLOCKED_PDB_SUBSTRINGS = (
     "-eval",
@@ -126,24 +127,31 @@ _ALLOWED_PDB_EXACT = frozenset(
         "file-pdf-save",
     }
 )
-_PDB_PATH_PARAM_TOKENS = (
-    "file",
-    "filename",
-    "path",
-    "uri",
-    "url",
-    "dir",
-    "directory",
-    "folder",
-    "dest",
-    "destination",
-    "source",
-    "src",
-    "target",
-    "output",
-    "input",
-    "location",
-    "pattern",
+_PDB_PATH_PARAM_TOKENS = frozenset(
+    {
+        "file",
+        "filename",
+        "filepath",
+        "path",
+        "pathname",
+        "uri",
+        "url",
+        "dir",
+        "dirname",
+        "directory",
+        "folder",
+        "dest",
+        "destination",
+        "source",
+        "src",
+        "target",
+        "output",
+        "outfile",
+        "input",
+        "infile",
+        "outdir",
+        "location",
+    }
 )
 _FORBIDDEN_FILTER_PROP_TOKENS = frozenset(
     {
@@ -1197,7 +1205,7 @@ class Gimp3Backend:
         raw_text = params.get("text")
         text = "" if raw_text is None else str(raw_text)
         font_name = params.get("font")
-        size = _finite_float(params.get("size", 48.0), "size", min_val=1.0)
+        size = _finite_float(params.get("size", 48.0), "size", min_val=1.0, max_val=float(MAX_DIMENSION))
         unit_name = str(params.get("unit", "px")).lower()
         unit = self.Gimp.Unit.point() if unit_name in ("pt", "point") else self.Gimp.Unit.pixel()
 
@@ -1304,7 +1312,7 @@ class Gimp3Backend:
             elif action == "invert":
                 Gimp.Selection.invert(img)
             elif action == "feather":
-                Gimp.Selection.feather(img, _finite_float(params.get("radius", 5.0), "radius", min_val=0.0))
+                Gimp.Selection.feather(img, _finite_float(params.get("radius", 5.0), "radius", min_val=0.0, max_val=float(MAX_DIMENSION)))
             elif action == "grow":
                 Gimp.Selection.grow(img, _strict_int(params.get("radius", 2), "radius", min_val=0, max_val=MAX_DIMENSION))
             elif action == "shrink":
@@ -1312,6 +1320,8 @@ class Gimp3Backend:
             elif action == "border":
                 Gimp.Selection.border(img, _strict_int(params.get("radius", 2), "radius", min_val=0, max_val=MAX_DIMENSION))
             elif action == "by_color":
+                if "color" not in params or params["color"] is None:
+                    raise BridgeError(ERR_INVALID_ARG, "'color' is required for selection action 'by_color'")
                 layer = self._get_layer(img, layer_id=params.get("layer_id"))
                 Gimp.context_push()
                 try:
@@ -1497,11 +1507,14 @@ class Gimp3Backend:
             target_id = params.get("filter_id")
             idx = params.get("index")
             if target_id is not None:
+                parsed_id = _strict_int(target_id, "filter_id")
                 for flt in filters:
-                    if hasattr(flt, "get_id") and flt.get_id() == int(target_id):
+                    if hasattr(flt, "get_id") and flt.get_id() == parsed_id:
                         return flt
-            if idx is not None and 0 <= int(idx) < len(filters):
-                return filters[int(idx)]
+            if idx is not None:
+                parsed_idx = _strict_int(idx, "index", min_val=0)
+                if parsed_idx < len(filters):
+                    return filters[parsed_idx]
             raise BridgeError(ERR_NOT_FOUND, "Specified filter not found on layer")
 
         def _op() -> dict[str, Any]:
@@ -1557,7 +1570,7 @@ class Gimp3Backend:
                 if "background_color" in params and params["background_color"] is not None:
                     Gimp.context_set_background(self._make_color(params["background_color"]))
                 if "brush_size" in params and params["brush_size"] is not None:
-                    Gimp.context_set_brush_size(_finite_float(params["brush_size"], "brush_size", min_val=0.1))
+                    Gimp.context_set_brush_size(_finite_float(params["brush_size"], "brush_size", min_val=0.1, max_val=float(MAX_DIMENSION)))
 
                 if action == "fill":
                     layer.edit_fill(Gimp.FillType.FOREGROUND)
@@ -1585,7 +1598,7 @@ class Gimp3Backend:
                         if params.get("filled", True):
                             layer.edit_fill(Gimp.FillType.FOREGROUND)
                         else:
-                            Gimp.context_set_line_width(_finite_float(params.get("stroke_width", 2.0), "stroke_width", min_val=0.1))
+                            Gimp.context_set_line_width(_finite_float(params.get("stroke_width", 2.0), "stroke_width", min_val=0.1, max_val=float(MAX_DIMENSION)))
                             layer.edit_stroke_selection()
                     finally:
                         if saved_sel is not None:
@@ -1623,6 +1636,40 @@ class Gimp3Backend:
         action = str(params.get("action", "undo")).lower()
         steps = _strict_int(params.get("steps", 1), "steps", min_val=1, max_val=100)
         done = 0
+        def _swap_checkpoint(
+            source_stack: list[tuple[Path, int, int, int]],
+            dest_map: dict[int, list[tuple[Path, int, int, int]]],
+        ) -> None:
+            ckpt = source_stack[-1]
+            new_ckpt = self._save_checkpoint(img)
+            new_path, _, _, new_size = new_ckpt
+            if new_size > MAX_TOTAL_CHECKPOINT_BYTES:
+                try:
+                    new_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise BridgeError(
+                    ERR_GIMP,
+                    f"Checkpoint size ({new_size} bytes) exceeds global budget ({MAX_TOTAL_CHECKPOINT_BYTES} bytes)",
+                )
+            try:
+                self._restore_checkpoint(img, ckpt)
+            except Exception:
+                # Unlink directly because new_ckpt has not been added to _total_checkpoint_bytes yet.
+                try:
+                    new_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            source_stack.pop()
+            self._unlink_ckpt(ckpt)
+            self._evict_global_checkpoint_budget(new_size)
+            dstack = dest_map.setdefault(img_id, [])
+            dstack.append(new_ckpt)
+            self._total_checkpoint_bytes += new_size
+            while len(dstack) > self._max_checkpoints:
+                self._unlink_ckpt(dstack.pop(0))
+
         if action == "checkpoint":
             self._push_checkpoint(self._undo_stacks, img)
             self._clear_stack(self._redo_stacks.setdefault(img_id, []))
@@ -1632,42 +1679,14 @@ class Gimp3Backend:
             for _ in range(steps):
                 if not undo_stack:
                     break
-                ckpt = undo_stack[-1]
-                redo_ckpt = self._save_checkpoint(img)
-                try:
-                    self._restore_checkpoint(img, ckpt)
-                except Exception:
-                    self._unlink_ckpt(redo_ckpt)
-                    raise
-                undo_stack.pop()
-                self._unlink_ckpt(ckpt)
-                self._evict_global_checkpoint_budget(redo_ckpt[3])
-                rstack = self._redo_stacks.setdefault(img_id, [])
-                rstack.append(redo_ckpt)
-                self._total_checkpoint_bytes += redo_ckpt[3]
-                while len(rstack) > self._max_checkpoints:
-                    self._unlink_ckpt(rstack.pop(0))
+                _swap_checkpoint(undo_stack, self._redo_stacks)
                 done += 1
         elif action == "redo":
             redo_stack = self._redo_stacks.get(img_id, [])
             for _ in range(steps):
                 if not redo_stack:
                     break
-                ckpt = redo_stack[-1]
-                undo_ckpt = self._save_checkpoint(img)
-                try:
-                    self._restore_checkpoint(img, ckpt)
-                except Exception:
-                    self._unlink_ckpt(undo_ckpt)
-                    raise
-                redo_stack.pop()
-                self._unlink_ckpt(ckpt)
-                self._evict_global_checkpoint_budget(undo_ckpt[3])
-                ustack = self._undo_stacks.setdefault(img_id, [])
-                ustack.append(undo_ckpt)
-                self._total_checkpoint_bytes += undo_ckpt[3]
-                while len(ustack) > self._max_checkpoints:
-                    self._unlink_ckpt(ustack.pop(0))
+                _swap_checkpoint(redo_stack, self._undo_stacks)
                 done += 1
         elif action == "clear_history":
             self._clear_image_checkpoints(img_id)
@@ -1970,7 +1989,7 @@ class Gimp3Backend:
 
     def _check_pdb_file_extension(self, proc_name: str, local_path: Path) -> None:
         low = proc_name.lower()
-        if low.startswith("file-") and low.endswith(("-export", "-save")):
+        if (low.startswith("file-") and low.endswith(("-export", "-save"))) or low.endswith("-export-to-file"):
             validate_output_extension(local_path, SUPPORTED_EXPORT_EXTENSIONS)
         elif low.startswith("file-") and low.endswith("-load"):
             self._validate_open_extension(local_path)
@@ -2019,7 +2038,8 @@ class Gimp3Backend:
                     details={"expected": list(type_map.keys())},
                 )
             ptype = type_map[prop_name]
-            is_path_param = any(tok in prop_name.lower() for tok in _PDB_PATH_PARAM_TOKENS)
+            prop_tokens = {t.rstrip("0123456789") for t in prop_name.lower().replace("_", "-").split("-")}
+            is_path_param = bool(prop_tokens & _PDB_PATH_PARAM_TOKENS)
             if ptype == "GFile" and value is not None:
                 if not isinstance(value, str):
                     raise BridgeError(ERR_INVALID_ARG, f"Argument '{prop_name}' (GFile) must be a string")

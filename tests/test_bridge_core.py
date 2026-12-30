@@ -320,3 +320,51 @@ class BridgeCoreTests(unittest.TestCase):
         router.dispatch("filter_manage", {"image_id": img_id, "action": "LIST"})
         s3 = router.dispatch("gimp_snapshot", {"image_id": img_id, "format": "jpeg", "max_dim": 64, "quality": 100})
         self.assertTrue(s3["cache_hit"])
+
+    def test_atomic_batch_blocks_cross_image_pdb_call_and_no_image_id_injection(self) -> None:
+        backend = FakeBackend()
+        seen_params: list[dict[str, Any]] = []
+        orig_call_pdb = backend.call_pdb
+
+        def _recording_call_pdb(params: dict[str, Any]) -> dict[str, Any]:
+            seen_params.append(dict(params))
+            return orig_call_pdb(params)
+
+        backend.call_pdb = _recording_call_pdb  # type: ignore[method-assign]
+        router = BridgeRouter(backend)
+        img1 = router.dispatch("image_create", {"width": 100, "height": 100})["image_id"]
+        img2 = router.dispatch("image_create", {"width": 100, "height": 100})["image_id"]
+
+        with self.assertRaises(BridgeError) as ctx:
+            router.dispatch(
+                "gimp_batch",
+                {
+                    "image_id": img1,
+                    "atomic": True,
+                    "steps": [{"tool": "pdb_call", "params": {"procedure": "gimp-image-flatten", "args": {"image": img2}}}],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "PERMISSION_DENIED")
+
+        # Drawable/item-only, duplicate, and bool image args must also be rejected in atomic batches.
+        for bad_pdb in (
+            {"procedure": "gimp-drawable-invert", "args": {"drawable": 999}},
+            {"procedure": "gimp-image-duplicate", "args": {"image": img1}},
+            {"procedure": "gimp-image-flatten", "args": {"image": True}},
+        ):
+            with self.assertRaises(BridgeError) as bad_ctx:
+                router.dispatch(
+                    "gimp_batch",
+                    {"image_id": img1, "atomic": True, "steps": [{"tool": "pdb_call", "params": bad_pdb}]},
+                )
+            self.assertEqual(bad_ctx.exception.code, "PERMISSION_DENIED")
+
+        router.dispatch(
+            "gimp_batch",
+            {
+                "image_id": img1,
+                "atomic": True,
+                "steps": [{"tool": "pdb_call", "params": {"procedure": "gimp-image-flatten", "args": {"image": img1}}}],
+            },
+        )
+        self.assertNotIn("image_id", seen_params[-1])

@@ -256,6 +256,8 @@ def detect_gimp_installations(
                 ver = ver_match.group(1) if ver_match else _probe_version(
                     ["flatpak", "run", FLATPAK_APP_ID, "--version"], runner
                 )
+                if ver is None or not ver.startswith("3."):
+                    return results
                 config_base = (
                     _default_native_config_base(plat, home)
                     if _flatpak_uses_host_xdg_config(runner)

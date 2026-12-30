@@ -472,7 +472,7 @@ class BridgeRouter:
                     raise BridgeError(ERR_INVALID_ARG, f"Batch step {idx} 'params' must be an object")
                 resolved_params = substitute_refs(raw_params, results)
                 if batch_image_id is not None and "image_id" not in resolved_params:
-                    if step_cmd not in ("image_create", "image_open", "image_list", "gimp_status", "pdb_search", "ping"):
+                    if step_cmd not in ("image_create", "image_open", "image_list", "gimp_status", "pdb_search", "pdb_call", "ping"):
                         resolved_params["image_id"] = batch_image_id
 
                 if undo_started and rollback_target is not None:
@@ -481,6 +481,37 @@ class BridgeRouter:
                             ERR_PERMISSION_DENIED,
                             f"Atomic batch on image {rollback_target} does not permit '{step_cmd}'",
                         )
+                    if step_cmd == "pdb_call" and not resolved_params.get("describe_only"):
+                        proc_name = str(resolved_params.get("procedure", "")).strip().lower()
+                        if (
+                            proc_name.startswith("gimp-image-new")
+                            or proc_name.startswith("gimp-image-duplicate")
+                            or proc_name.startswith("gimp-image-delete")
+                            or proc_name == "gimp-edit-paste-as-new-image"
+                            or (proc_name.startswith("file-") and proc_name.endswith("-load"))
+                            or not proc_name.startswith("gimp-image-")
+                        ):
+                            raise BridgeError(
+                                ERR_PERMISSION_DENIED,
+                                f"Atomic batch on image {rollback_target} does not permit PDB procedure '{proc_name}'",
+                            )
+                        pdb_args = resolved_params.get("args")
+                        matched_target = False
+                        if isinstance(pdb_args, dict):
+                            for key in ("image", "image_id", "image-id"):
+                                if key in pdb_args and pdb_args[key] is not None:
+                                    target_img = pdb_args[key]
+                                    if not _is_strict_int(target_img) or target_img != rollback_target:
+                                        raise BridgeError(
+                                            ERR_PERMISSION_DENIED,
+                                            f"Atomic batch on image {rollback_target} does not permit mutating image {target_img!r} via pdb_call",
+                                        )
+                                    matched_target = True
+                        if not matched_target:
+                            raise BridgeError(
+                                ERR_PERMISSION_DENIED,
+                                f"Atomic batch on image {rollback_target} requires explicit image={rollback_target} for pdb_call '{proc_name}'",
+                            )
                     if step_cmd in _MUTATING_COMMANDS and not self._is_readonly_subaction(step_cmd, resolved_params):
                         step_img_id = resolved_params.get("image_id")
                         if step_img_id is not None and step_img_id != rollback_target:

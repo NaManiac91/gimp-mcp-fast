@@ -276,3 +276,94 @@ class ClientServerTests(unittest.TestCase):
                 self.assertFalse(fresh.exists())
             finally:
                 fresh_client.close()
+
+    def test_tcp_oversized_drain_deadline_and_preauth_validation(self) -> None:
+        import json
+        import socket
+        import time
+
+        from gimp_mcp_fast.protocol import ERR_PROTOCOL, make_request, read_frame, write_frame
+
+        server = BridgeServer(BridgeRouter(FakeBackend(), mode="live"), runtime_dir=self.rdir, transport="tcp")
+        state = server.start()
+        thread = threading.Thread(target=server.serve_main_thread, daemon=True)
+        thread.start()
+        try:
+            # 1. Oversized pre-auth frame >64 KiB still delivers ERR_PROTOCOL without TCP RST.
+            with socket.create_connection((state["host"], state["port"]), timeout=3.0) as sock:
+                big_payload = json.dumps(make_request(1, "ping", {"pad": "x" * 80000}, token=state["token"])).encode("utf-8")
+                sock.sendall(len(big_payload).to_bytes(4, "big") + big_payload)
+                resp = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp["error"]["code"], ERR_PROTOCOL)
+
+            # 2. Slow-drip peer after ERR_PROTOCOL releases its client slot within the wall-clock deadline (<1.2 s).
+            from gimp_mcp_fast.plugin.gimp_mcp_fast_plugin import MAX_CONCURRENT_CLIENTS
+
+            with socket.create_connection((state["host"], state["port"]), timeout=3.0) as sock:
+                header = (100000).to_bytes(4, "big")
+                sock.sendall(header + b"x" * 16)
+                resp = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp["error"]["code"], ERR_PROTOCOL)
+                start = time.monotonic()
+                released = False
+                for _ in range(15):
+                    try:
+                        sock.sendall(b"a")
+                    except OSError:
+                        pass
+                    if server._client_slots._value == MAX_CONCURRENT_CLIENTS:
+                        released = True
+                        break
+                    time.sleep(0.08)
+                self.assertTrue(released, "server failed to release slow-drip client slot promptly")
+                self.assertLess(time.monotonic() - start, 1.2)
+
+            # 3. Unauthenticated invalid req id counts toward MAX_AUTH_FAILURES and closes socket.
+            from gimp_mcp_fast.plugin.gimp_mcp_fast_plugin import MAX_AUTH_FAILURES
+
+            with socket.create_connection((state["host"], state["port"]), timeout=3.0) as sock:
+                for _ in range(MAX_AUTH_FAILURES):
+                    write_frame(sock, {"v": 1, "id": True, "cmd": "ping", "params": {}})
+                    resp = read_frame(sock, timeout=3.0)
+                    self.assertEqual(resp["error"]["code"], ERR_PROTOCOL)
+                with self.assertRaises((EOFError, OSError)):
+                    write_frame(sock, {"v": 1, "id": True, "cmd": "ping", "params": {}})
+                    read_frame(sock, timeout=1.0)
+
+            # 4. Boolean protocol version v=True is rejected.
+            with socket.create_connection((state["host"], state["port"]), timeout=3.0) as sock:
+                write_frame(sock, {"v": True, "id": 1, "cmd": "ping", "params": {}, "token": state["token"]})
+                resp_bool_v = read_frame(sock, timeout=3.0)
+                self.assertEqual(resp_bool_v["error"]["code"], ERR_PROTOCOL)
+        finally:
+            server.stop()
+            thread.join(timeout=2.0)
+
+    def test_headless_worker_state_ownership_and_pid_collision(self) -> None:
+        from gimp_mcp_fast.headless import HeadlessWorker
+        from gimp_mcp_fast.security import write_state_file
+
+        state_path = self.rdir / "bridge.json"
+
+        # 1. Token mismatch with SAME PID (Flatpak PID reuse) must NOT delete foreign bridge.json.
+        write_state_file(state_path, {"transport": "tcp", "host": "127.0.0.1", "port": 1, "pid": 42, "token": "new-tok"})
+        HeadlessWorker._remove_owned_state(state_path, "old-tok", 42)
+        self.assertTrue(state_path.exists())
+
+        # 2. Corrupt/unreadable state file (read_state_file returns None) must NOT be deleted blindly.
+        corrupt = self.rdir / "corrupt.json"
+        corrupt.write_text("{bad json", encoding="utf-8")
+        HeadlessWorker._remove_owned_state(corrupt, "tok", 42)
+        self.assertTrue(corrupt.exists())
+
+        # 3. Exact token match deletes owned bridge.json.
+        HeadlessWorker._remove_owned_state(state_path, "new-tok", 42)
+        self.assertFalse(state_path.exists())
+
+        # 4. Tokenless ownership must NOT delete a file that carries a token, and deletes matching tokenless PID.
+        write_state_file(state_path, {"transport": "unix", "path": "/tmp/a.sock", "pid": 99, "token": "tok"})
+        HeadlessWorker._remove_owned_state(state_path, None, 99)
+        self.assertTrue(state_path.exists())
+        write_state_file(state_path, {"transport": "unix", "path": "/tmp/a.sock", "pid": 99, "token": None})
+        HeadlessWorker._remove_owned_state(state_path, None, 99)
+        self.assertFalse(state_path.exists())
