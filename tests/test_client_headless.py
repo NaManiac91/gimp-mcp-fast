@@ -338,3 +338,32 @@ class ClientServerTests(unittest.TestCase):
         finally:
             server.stop()
             thread.join(timeout=2.0)
+
+    def test_headless_worker_state_ownership_and_pid_collision(self) -> None:
+        from gimp_mcp_fast.headless import HeadlessWorker
+        from gimp_mcp_fast.security import write_state_file
+
+        state_path = self.rdir / "bridge.json"
+
+        # 1. Token mismatch with SAME PID (Flatpak PID reuse) must NOT delete foreign bridge.json.
+        write_state_file(state_path, {"transport": "tcp", "host": "127.0.0.1", "port": 1, "pid": 42, "token": "new-tok"})
+        HeadlessWorker._remove_owned_state(state_path, "old-tok", 42)
+        self.assertTrue(state_path.exists())
+
+        # 2. Corrupt/unreadable state file (read_state_file returns None) must NOT be deleted blindly.
+        corrupt = self.rdir / "corrupt.json"
+        corrupt.write_text("{bad json", encoding="utf-8")
+        HeadlessWorker._remove_owned_state(corrupt, "tok", 42)
+        self.assertTrue(corrupt.exists())
+
+        # 3. Exact token match deletes owned bridge.json.
+        HeadlessWorker._remove_owned_state(state_path, "new-tok", 42)
+        self.assertFalse(state_path.exists())
+
+        # 4. Tokenless ownership must NOT delete a file that carries a token, and deletes matching tokenless PID.
+        write_state_file(state_path, {"transport": "unix", "path": "/tmp/a.sock", "pid": 99, "token": "tok"})
+        HeadlessWorker._remove_owned_state(state_path, None, 99)
+        self.assertTrue(state_path.exists())
+        write_state_file(state_path, {"transport": "unix", "path": "/tmp/a.sock", "pid": 99, "token": None})
+        HeadlessWorker._remove_owned_state(state_path, None, 99)
+        self.assertFalse(state_path.exists())

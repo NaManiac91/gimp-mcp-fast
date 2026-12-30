@@ -26,7 +26,7 @@ Measured on Linux with Python 3.12 and GIMP 3.2.8 (Flatpak):
 
 - **Local IPC (`AF_UNIX`, 500 `ping` calls):** `0.097 ms` min · `0.116 ms` avg · `0.140 ms` p95
 - **Local IPC (authenticated loopback TCP + CSPRNG token, 500 `ping` calls):** `0.214 ms` min · `0.328 ms` avg · `0.497 ms` p95
-- **Full test suite (53 unit tests passing; live GIMP 3.2.8 headless end-to-end benchmark originally measured at `32/32` in `7.7 s`):** includes 6-step atomic batch, non-destructive filters, PNG export, WebP snapshot + cache hit, single-layer snapshot isolation, `GIMP_MCP_OUTPUT_DIR`, sRGB-to-linear pixel accuracy, PDB search/describe/call, `pdb_call` security denylist, masks, XCF checkpoint undo/redo, atomic rollback, and TCP RST/slow-drip bounds
+- **Full test suite (54 unit tests passing; live GIMP 3.2.8 headless end-to-end benchmark originally measured at `32/32` in `7.7 s`):** includes 6-step atomic batch, non-destructive filters, PNG export, WebP snapshot + cache hit, single-layer snapshot isolation, `GIMP_MCP_OUTPUT_DIR`, sRGB-to-linear pixel accuracy, PDB search/describe/call, `pdb_call` security denylist, masks, XCF checkpoint undo/redo, atomic rollback, and TCP RST/slow-drip bounds
 
 ---
 
