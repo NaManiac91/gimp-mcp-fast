@@ -315,6 +315,27 @@ class BridgeServer:
         except OSError:
             return False
 
+    @staticmethod
+    def _close_after_error(conn: socket.socket) -> None:
+        """Half-close and briefly drain unread TCP bytes so the peer gets the error frame instead of RST."""
+        if conn.family == getattr(socket, "AF_UNIX", None):
+            return
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        try:
+            conn.settimeout(0.25)
+            drained = 0
+            # Cap drained bytes strictly so an abusive peer cannot stall a client slot.
+            while drained < 65536:
+                chunk = conn.recv(8192)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+
     def _handle_client(self, conn: socket.socket) -> None:
         authenticated = self.token is None
         auth_failures = 0
@@ -329,7 +350,8 @@ class BridgeServer:
                     # Close quietly on clean EOF or idle/pre-auth timeout so no unsolicited frame pollutes client state.
                     break
                 except BridgeError as exc:
-                    self._safe_write(conn, make_response(None, error=exc))
+                    if self._safe_write(conn, make_response(None, error=exc)):
+                        self._close_after_error(conn)
                     break
 
                 req_id = req.get("id")
