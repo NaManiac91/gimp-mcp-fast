@@ -347,7 +347,7 @@ class GimpBackendSecurityTests(unittest.TestCase):
             for bad in (
                 "FILE:///etc/passwd",
                 "file:///etc/passwd",
-                "file://evil.com" + str(ok_png),
+                ok_png.as_uri().replace("file:///", "file://evil.com/", 1),
                 "http://evil.com/a.png",
                 "sftp://evil.com/a.png",
                 "smb://evil.com/a.png",
@@ -357,7 +357,9 @@ class GimpBackendSecurityTests(unittest.TestCase):
                 with self.assertRaises(BridgeError, msg=f"Should reject {bad!r}"):
                     Gimp3Backend._validate_pdb_string_path(bad)
 
-            uri_res = Gimp3Backend._validate_pdb_string_path("FILE://localhost" + str(ok_png))
+            uri_res = Gimp3Backend._validate_pdb_string_path(
+                ok_png.as_uri().replace("file:///", "FILE://localhost/", 1)
+            )
             self.assertTrue(uri_res.startswith("file:///"))
 
             # Non-file procedure with GStrv path parameter and file-png-export with bad extension

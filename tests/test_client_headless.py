@@ -85,31 +85,32 @@ class ClientServerTests(unittest.TestCase):
             thread.join(timeout=2.0)
 
     def test_build_headless_command_flatpak_and_native(self) -> None:
-        fp = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.rdir)
-        cmd, env = build_headless_command(
-            fp,
-            runtime_dir=self.rdir / "rt",
-            profile_dir=self.rdir / "prof",
-            transport="tcp",
-            allowed_roots=str(self.rdir / "allowed"),
-            output_dir=str(self.rdir / "out"),
-        )
-        self.assertEqual(cmd[:2], ["flatpak", "run"])
-        self.assertTrue(any(arg.startswith("--env=GIMP_MCP_RUNTIME_DIR=") for arg in cmd))
-        self.assertTrue(any(arg.startswith("--env=GIMP3_DIRECTORY=") for arg in cmd))
-        self.assertTrue(any(arg.startswith("--env=GIMP_MCP_ALLOWED_ROOTS=") for arg in cmd))
-        self.assertTrue(any(arg.startswith("--env=GIMP_MCP_OUTPUT_DIR=") for arg in cmd))
-        self.assertTrue(any(arg.startswith("--filesystem=") and arg.endswith(":create") for arg in cmd))
-        self.assertIn("--batch-interpreter=python-fu-eval", cmd)
-        self.assertIn("--quit", cmd)
-        self.assertIn("GIMP_MCP_RUNTIME_DIR", env)
-        self.assertIn("GIMP_MCP_ALLOWED_ROOTS", env)
-        self.assertIn("GIMP_MCP_OUTPUT_DIR", env)
-
-        with self.assertRaises(BridgeError):
-            build_headless_command(fp, runtime_dir=self.rdir / "rt", idle_timeout=float("inf"))
+        if os.name == "posix":
+            fp = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.rdir)
+            cmd, env = build_headless_command(
+                fp,
+                runtime_dir=self.rdir / "rt",
+                profile_dir=self.rdir / "prof",
+                transport="tcp",
+                allowed_roots=str(self.rdir / "allowed"),
+                output_dir=str(self.rdir / "out"),
+            )
+            self.assertEqual(cmd[:2], ["flatpak", "run"])
+            self.assertTrue(any(arg.startswith("--env=GIMP_MCP_RUNTIME_DIR=") for arg in cmd))
+            self.assertTrue(any(arg.startswith("--env=GIMP3_DIRECTORY=") for arg in cmd))
+            self.assertTrue(any(arg.startswith("--env=GIMP_MCP_ALLOWED_ROOTS=") for arg in cmd))
+            self.assertTrue(any(arg.startswith("--env=GIMP_MCP_OUTPUT_DIR=") for arg in cmd))
+            self.assertTrue(any(arg.startswith("--filesystem=") and arg.endswith(":create") for arg in cmd))
+            self.assertIn("--batch-interpreter=python-fu-eval", cmd)
+            self.assertIn("--quit", cmd)
+            self.assertIn("GIMP_MCP_RUNTIME_DIR", env)
+            self.assertIn("GIMP_MCP_ALLOWED_ROOTS", env)
+            self.assertIn("GIMP_MCP_OUTPUT_DIR", env)
 
         native = GimpInstallation("native", ("gimp-3.2",), "3.2.8", self.rdir)
+        with self.assertRaises(BridgeError):
+            build_headless_command(native, runtime_dir=self.rdir / "rt", idle_timeout=float("inf"))
+
         cmd_n, _ = build_headless_command(native, runtime_dir=self.rdir / "rt")
         self.assertEqual(cmd_n[0], "gimp-3.2")
         self.assertIn("-i", cmd_n)
@@ -117,19 +118,27 @@ class ClientServerTests(unittest.TestCase):
     def test_headless_sanitizes_env_and_validates_flatpak_paths(self) -> None:
         from unittest import mock
 
-        fp = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.rdir)
+        native = GimpInstallation("native", ("gimp-3.2",), "3.2.8", self.rdir)
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret", "AWS_SECRET_ACCESS_KEY": "aws-secret"}, clear=False):
-            cmd, env = build_headless_command(
+            _, env_n = build_headless_command(
+                native,
+                runtime_dir=self.rdir / "rt",
+                allowed_roots=str(self.rdir / "allowed"),
+            )
+        self.assertNotIn("OPENAI_API_KEY", env_n)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env_n)
+
+        if os.name == "posix":
+            fp = GimpInstallation("flatpak", ("flatpak", "run", "org.gimp.GIMP"), "3.2.8", self.rdir)
+            cmd, _ = build_headless_command(
                 fp,
                 runtime_dir=self.rdir / "rt",
                 allowed_roots=str(self.rdir / "allowed"),
             )
-        self.assertNotIn("OPENAI_API_KEY", env)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-        self.assertTrue(any(arg == f"--filesystem={(self.rdir / 'allowed').resolve()}:rw" for arg in cmd))
+            self.assertTrue(any(arg == f"--filesystem={(self.rdir / 'allowed').resolve()}:rw" for arg in cmd))
 
-        with self.assertRaises(BridgeError):
-            build_headless_command(fp, runtime_dir=self.rdir / "bad:path")
+            with self.assertRaises(BridgeError):
+                build_headless_command(fp, runtime_dir=self.rdir / "bad:path")
 
     def test_server_lock_auth_reset_version_surrogate_and_idle_timeout(self) -> None:
         import socket
